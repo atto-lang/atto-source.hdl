@@ -16,7 +16,7 @@ test('checked declaration facts preserve exact widths and RTL',()=>{
   assert.equal(h.unit,unit);
   assert.equal(h.source_sha256,createHash('sha256').update(source).digest('hex'));
   assert.deepEqual([f.id,f.ret,f.coverage,f.line],['add8/2','u8','partial',0]);
-  assert.deepEqual(p.map(x=>[x.id,x.type,x.param_index]),[['add8/2#a@0','u8',0],['add8/2#b@0','u8',1]]);
+  assert.deepEqual(p.filter(x=>x.kind==='binding').map(x=>[x.id,x.type,x.param_index]),[['add8/2#a@0','u8',0],['add8/2#b@0','u8',1]]);
   assert.equal(compileSource(source).systemVerilog,before);
   for(let w=1;w<=64;w++){
     const s='fnc f(u'+w+' x): u'+w+' { return x; }';
@@ -59,4 +59,24 @@ test('real CLI exact source and fail closed output',()=>{
       assert.notEqual(denied.status,0);assert.equal(denied.stdout,'');
     }
   }finally{rmSync(d,{recursive:true,force:true});}
+});
+
+test('checked RTL input read multiplicity and output lineage for every width',()=>{
+  for(let w=1;w<=64;w++){
+    const t='u'+w,id='f/2',a=id+'#a@0',b=id+'#b@0';
+    for(const [expression,reads,edges,rel] of [
+      ['a',[a],[a],'COPIED_FROM'],
+      ['a+b+a',[a,b,a],[a,b],'DERIVED_FROM'],
+      ['b-a+b',[b,a,b],[b,a],'DERIVED_FROM'],
+      ['0',[],[],'DERIVED_FROM'],
+    ]){
+      const s='fnc f('+t+' a,'+t+' b):'+t+' {return '+expression+';}';
+      const before=compileSource(s).systemVerilog;
+      const facts=rows(emitIndexDeclarations(s,'logical'));
+      assert.deepEqual(facts.filter(x=>x.kind==='ref').map(x=>x.binding),reads);
+      assert.deepEqual(facts.filter(x=>x.kind==='flow').map(x=>[x.src,x.dst,x.rel]),edges.map(k=>[k,id+'#return',rel]));
+      assert.equal(compileSource(s).systemVerilog,before);
+      assert.ok(facts.find(x=>x.kind==='function').gaps.includes('control-and-sites-not-exported'));
+    }
+  }
 });
