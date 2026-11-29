@@ -80,3 +80,25 @@ test('checked RTL input read multiplicity and output lineage for every width',()
     }
   }
 });
+
+test('bounded compiler expression/lineage oracle across all unsigned widths',()=>{
+  let cases=0,reads=0,edges=0,dedupWitness=0;
+  for(let w=1;w<=64;w++){
+    const atoms=[['a',['a']],['b',['b']],['0',[]]];
+    const trees=[...atoms,...['+','-'].flatMap(op=>atoms.flatMap(([a,ra])=>atoms.map(([b,rb])=>['('+a+op+b+')',[...ra,...rb]])))];
+    const domain=[...trees,...trees.flatMap(([a,ra])=>atoms.map(([b,rb])=>['('+a+'+'+b+')',[...ra,...rb]]))];
+    for(const [expr,expected] of domain){
+      const source='fnc f(u'+w+' a,u'+w+' b):u'+w+' {return '+expr+';}';
+      const before=compileSource(source).systemVerilog;
+      const facts=rows(emitIndexDeclarations(source,'logical'));
+      const er=expected.map(x=>'f/2#'+x+'@0');
+      const ef=[...new Set(er)].map(src=>[src,'f/2#return',expr==='a'||expr==='b'?'COPIED_FROM':'DERIVED_FROM']);
+      assert.deepEqual(facts.filter(x=>x.kind==='ref').map(x=>x.binding),er);
+      assert.deepEqual(facts.filter(x=>x.kind==='flow').map(x=>[x.src,x.dst,x.rel]),ef);
+      assert.equal(compileSource(source).systemVerilog,before);
+      cases++;reads+=er.length;edges+=ef.length;
+      if(er.length!==new Set(er).size)dedupWitness++;
+    }
+  }
+  assert.deepEqual([cases,reads,edges,dedupWitness],[5376,9344,6912,2176]);
+});
