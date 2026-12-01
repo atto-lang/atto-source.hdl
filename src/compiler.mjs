@@ -292,9 +292,11 @@ function rejectHybridActorMemory(ts) {
   }
 }
 
-export function parseHardwareSource(source) {
+export function parseHardwareSource(source) { return parseHardwareSourceProfile(source, false); }
+function parseHardwareSourceProfile(source, indexRootOnly) {
   const masked=validatedHardwareSource(source);
   if(isClosedQuantityProfile(masked)){
+    if(indexRootOnly)fail('HDL_INDEX_PROFILE',{offset:0},'closed quantity profile is not indexed');
     const value=foldClosedQuantity(masked,fail,source);
     return admitProgram({name:'main',params:[],returnWidth:64,signed:true,expression:{kind:'constant',width:64,decimal:value.toString()}});
   }
@@ -310,6 +312,7 @@ export function parseHardwareSource(source) {
   // unchecked import, or synthetic hardware module.
   let hasNamespace=false;
   if(peek().value==='use'){
+    if(indexRootOnly)fail('HDL_INDEX_PROFILE',peek(),'namespace identity is not exported by this profile');
     take();expect('namespace');ident();expect(';');
     hasNamespace=true;
   }
@@ -319,6 +322,7 @@ export function parseHardwareSource(source) {
   // Public file exports can surround the single scalar declaration. No package linker.
   const fileExports=new Set();
   function fileExport() {
+    if(indexRootOnly)fail('HDL_INDEX_PROFILE',peek(),'file export metadata is not indexed');
     const at=expect('export');expect('pub');
     if(peek().value==='[') {
       take();expect('pkg');expect(']');
@@ -471,6 +475,8 @@ export function compileStrictSource(source){
   return {program,systemVerilog:emitSystemVerilog(program)};
 }
 export function compileSource(source){const program=parseHardwareSource(source);return {program,systemVerilog:emitSystemVerilog(program)};}
+// Checked unsigned root profile only; ordinary compiler admission is unchanged.
+export function compileIndexDeclarationSource(source){const program=parseHardwareSourceProfile(source,true);return {program,systemVerilog:emitSystemVerilog(program)};}
 // Opt-in closed public provider profile. The host must authenticate manifest
 // and inventory before calling. Nonnegative signed-int literals are exactly
 // representable as u64 RTL; negative values and other signed operations are

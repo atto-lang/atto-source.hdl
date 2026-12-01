@@ -5,7 +5,7 @@ import {constants as flags} from 'node:fs';
 import {TextDecoder} from 'node:util';
 
 const MAX_SOURCE_BYTES=128*1024;
-async function readBoundedSource(path) {
+async function readBoundedSource(path, exact=false) {
   // Protect CLI memory and avoid following symlink paths or hanging on FIFOs.
   const mask=flags.O_RDONLY|flags.O_NOFOLLOW|flags.O_NONBLOCK;
   const handle=await open(path,mask);
@@ -22,19 +22,28 @@ async function readBoundedSource(path) {
     }
     if(offset>MAX_SOURCE_BYTES)
       throw new Error('HDL_SOURCE_LIMIT: input grew beyond 128 KiB');
-    return new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,offset));
+    const input=bytes.subarray(0,offset);
+    if(exact && input.length>=3 && input[0]===0xef && input[1]===0xbb && input[2]===0xbf)
+      throw new Error('HDL_INDEX_SOURCE: BOM cannot be erased from exact source identity');
+    return new TextDecoder('utf-8',{fatal:true}).decode(input);
   }finally{
     await handle.close();
   }
 }
 import {compileSource,compileStrictSource} from '../src/compiler.mjs';
 import {compileBooleanReduction} from '../src/boolean_reduction.mjs';
+import {emitIndexDeclarations} from '../src/index_declarations_v1.mjs';
 const args=process.argv.slice(2),strict=args[0]==='--verify=strict',bool=args[0]==='--verify=bool';
-if(strict||bool)args.shift();
-if(args.length!==2||args.some(a=>a.startsWith('--'))){console.error('Usage: node bin/oreslang-hdl.mjs [--verify=strict|--verify=bool] INPUT.atto OUTPUT.sv (legacy .ores accepted)');process.exitCode=2;}
+const index=args[0]==='--index-facts-v1';
+if(strict||bool||index)args.shift();
+if(args.length!==2||args[0].startsWith('--')||(!index&&args[1].startsWith('--'))){console.error('Usage: node bin/oreslang-hdl.mjs [--verify=strict|--verify=bool] INPUT.atto OUTPUT.sv (legacy .ores accepted) or --index-facts-v1 INPUT.atto LOGICAL_UNIT');process.exitCode=2;}
 else try{
   const [src,out]=args;
+  if(index){
+    process.stdout.write(emitIndexDeclarations(await readBoundedSource(src,true),out));
+  }else{
   const {systemVerilog}=(bool?compileBooleanReduction:strict?compileStrictSource:compileSource)(await readBoundedSource(src));
   await writeFile(out,systemVerilog,{flag:'wx'});
   console.log('Experimental RTL generated at '+out);
+  }
 }catch(e){console.error(e instanceof Error?e.message:'unrecognized failure');process.exitCode=1;}
