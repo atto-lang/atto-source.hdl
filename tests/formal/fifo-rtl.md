@@ -18,3 +18,11 @@ Local execution: Node --check and --vectors-only passed. No local Icarus/Yosys.
 No compiler-generated RTL, CDC, liveness, multi-producer, fairness, RAM inference,
 device timing, or private export claim. Do not count RTL, synthesis, or SAT
 as passed before actual hosted execution.
+
+Hosted run 47225212599 reached capacity-8 SAT at depth 20 and hit the external
+120-second timeout, after all 12 RTL and synthesized-netlist simulations and
+four smaller SAT checks. The new gate retains every depth and both mutants,
+logs each completed profile, executes the mutant controls before capacity 8,
+and gives that largest solver obligation 570 seconds (600-second external
+limit). A timeout is still a hard failure; no proof or simulation is skipped.
+Local exact updated replay passes syntax and the 12,756-cycle vector checks.

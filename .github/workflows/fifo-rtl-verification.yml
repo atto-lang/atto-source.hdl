@@ -9,7 +9,7 @@ permissions:
 jobs:
   fifo-rtl:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -34,7 +34,8 @@ jobs:
           git log -1 --format='SOURCE_HEAD_TREE %H %T'
           test "$(git hash-object --no-filters rtl/atto_fifo.sv)" = 9d87d8bdb3b7bc6bb890ef9e941a0aa6016b852f
           test "$(git hash-object --no-filters tests/formal/fifo-miter.sv)" = 62a1c5f93d0ebb1f31dc77c09f880a8d006f983d
-          test "$(git hash-object --no-filters tests/formal/fifo-rtl-replay.mjs)" = 4502df2c6ef4ba7fe341341ab65643177405d852
+          test "$(git hash-object --no-filters tests/formal/fifo-rtl-replay.mjs)" = cb892da3c3fc092620fe98c6bed8afebf828b782
+          test "$(git hash-object --no-filters src/formal-proof-result.mjs)" = 79134ff60853356cc0dc9ae9e13ede8319464209
           test "$(git hash-object --no-filters tests/formal/fifo.mjs)" = c8acbcf739895ce3afb2d25f5d8939e4c15bc713
       - name: RTL and netlist simulation, bounded SAT and negative mutants
         run: node tests/formal/fifo-rtl-replay.mjs

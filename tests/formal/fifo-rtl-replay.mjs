@@ -64,7 +64,7 @@ if(process.argv.includes('--vectors-only')) process.exit(0);
 const dir=mkdtempSync(join(tmpdir(),'atto-fifo-rtl-'));
 const rtl=readFileSync(new URL('../../rtl/atto_fifo.sv',import.meta.url),'utf8');
 const miter=readFileSync(new URL('./fifo-miter.sv',import.meta.url),'utf8');
-const run=(tool,args)=>spawnSync(tool,args,{cwd:dir,encoding:'utf8',timeout:120000,maxBuffer:32*1024*1024,env:{...process.env,LC_ALL:'C'}});
+const run=(tool,args,timeout=120000)=>spawnSync(tool,args,{cwd:dir,encoding:'utf8',timeout,maxBuffer:32*1024*1024,env:{...process.env,LC_ALL:'C'}});
 const clean=(r,label)=>{if(r.status!==0||r.signal||r.error)throw Error(label+': '+String(r.error??r.stderr??r.status));};
 try{
   writeFileSync(join(dir,'fifo.sv'),rtl);writeFileSync(join(dir,'miter.sv'),miter);
@@ -73,22 +73,29 @@ try{
     clean(run('iverilog',['-g2012','-s','tb','-o','sim','fifo.sv','tb.sv']),`compile c${c} w${w}`);
     const r=run('vvp',['sim']);clean(r,`simulate c${c} w${w}`);
     assert.equal(r.stdout.split(/\r?\n/).filter(l=>l===`FIFO_SIM_PASS cycles=${rows.length}`).length,1);
+    console.log(`FIFO_RTL_SIM_PASS capacity=${c} width=${w} cycles=${rows.length}`);
     const synth=`read_verilog -sv fifo.sv; chparam -set CAPACITY ${c} -set DATA_WIDTH ${w} atto_fifo; synth -top atto_fifo; check -assert; write_verilog -noattr netlist.sv`;
     clean(run('yosys',['-Q','-T','-p',synth]),`synthesize c${c} w${w}`);
+    console.log(`FIFO_SYNTH_PASS capacity=${c} width=${w}`);
     // Parameter specialization is already fixed in the synthesized netlist.
     writeFileSync(join(dir,'tb.sv'),bench(c,w,rows).replace(` #(.CAPACITY(${c}),.DATA_WIDTH(${w}))`,''));
     clean(run('iverilog',['-g2012','-s','tb','-o','sim','netlist.sv','tb.sv']),`netlist compile c${c} w${w}`);
     const nr=run('vvp',['sim']);clean(nr,`netlist simulate c${c} w${w}`);
     assert.equal(nr.stdout.split(/\r?\n/).filter(l=>l===`FIFO_SIM_PASS cycles=${rows.length}`).length,1);
+    console.log(`FIFO_NETLIST_SIM_PASS capacity=${c} width=${w} cycles=${rows.length}`);
   }
   const prove=(c,seq,equivalent)=>{
-    const script=`read_verilog -sv fifo.sv miter.sv; chparam -set CAPACITY ${c} -set DATA_WIDTH 2 fifo_miter; prep -top fifo_miter -flatten; memory_map; opt; sat ${equivalent?'-verify':'-falsify'} -seq ${seq} -set-at 1 rst 1 -set-init-zero -set-def-inputs -prove ok 1`;
-    requireYosysSatResult(run('yosys',['-Q','-T','-p',script]),equivalent,`FIFO c${c} seq${seq}`);
+    const seconds=c===8?570:100;
+    console.log(`FIFO_SAT_START capacity=${c} depth=${seq} equivalent=${equivalent} budget_seconds=${seconds}`);
+    const script=`read_verilog -sv fifo.sv miter.sv; chparam -set CAPACITY ${c} -set DATA_WIDTH 2 fifo_miter; prep -top fifo_miter -flatten; memory_map; opt; sat ${equivalent?'-verify':'-falsify'} -timeout ${seconds} -seq ${seq} -set-at 1 rst 1 -set-init-zero -set-def-inputs -prove ok 1`;
+    requireYosysSatResult(run('yosys',['-Q','-T','-p',script],(seconds+30)*1000),equivalent,`FIFO c${c} seq${seq}`);
+    console.log(`FIFO_SAT_PASS capacity=${c} depth=${seq} equivalent=${equivalent}`);
   };
-  for(const c of [1,2,3,4,8])prove(c,2*c+4,true);
+  for(const c of [1,2,3,4])prove(c,2*c+4,true);
   const mutant=rtl.replace('(count != LIMIT || pop)','(count != LIMIT)');
   assert.notEqual(mutant,rtl);writeFileSync(join(dir,'fifo.sv'),mutant);prove(2,8,false);
   const mutant2=rtl.replace('storage[tail] <= in_data;','storage[head] <= in_data;');
   assert.notEqual(mutant2,rtl);writeFileSync(join(dir,'fifo.sv'),mutant2);prove(3,10,false);
+  writeFileSync(join(dir,'fifo.sv'),rtl);prove(8,20,true);
   console.log('FIFO_RTL_PASS rtl_profiles=12 netlist_profiles=12 bounded_proofs=5 mutants=2');
 }finally{rmSync(dir,{recursive:true,force:true});}
