@@ -1,0 +1,42 @@
+name: Hardware modulo banking proof (model only)
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bank-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
+      - name: Verify exact source and proof inputs
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          test "$(git hash-object --no-filters tests/formal/modulo-bank-row.smt2)" = 0f5269ed56d227286c70209d8d2904492e76d5a2
+          test "$(git hash-object --no-filters src/hardware-bank-proof.mjs)" = 54fc36bf65b2011efd82a64e7fcc13e190631ec2
+      - name: Replay abstract bank and row obligations
+        run: |
+          set -euo pipefail
+          z3 --version
+          timeout 120s z3 -smt2 tests/formal/modulo-bank-row.smt2 > "$RUNNER_TEMP/bank.log" 2> "$RUNNER_TEMP/bank.err"
+          test ! -s "$RUNNER_TEMP/bank.err"
+          { for i in $(seq 1 36); do echo unsat; done; printf '%s\n' sat sat; } > "$RUNNER_TEMP/bank.expected"
+          diff -u "$RUNNER_TEMP/bank.expected" "$RUNNER_TEMP/bank.log"
+          cat "$RUNNER_TEMP/bank.log"
+      - name: Exhaustive pairwise production helper differential
+        run: node --test tests/hardware-bank-pairwise-exhaustive.test.mjs
