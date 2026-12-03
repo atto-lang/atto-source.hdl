@@ -63,7 +63,7 @@ test('nominal methods cannot fall through to scalar RTL emission',()=>{
  }
  // Ordinary callable names do not become nominal declaration markers.
  for(const name of ['method','mtd']){
-  const p=compileSource('pub fnc '+name+'() -> u8 { return 42; }');
-  assert.equal(evaluateReference(p.program,{}),42n);
+  const p=compileSource('pub fnc '+name+'(u8 x) -> u8 { return x; }');
+  assert.equal(evaluateReference(p.program,{x:42n}),42n);
  }
 });
