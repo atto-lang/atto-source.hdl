@@ -67,3 +67,39 @@ test('signed arithmetic exhaustive 1..6-bit no-overflow differential',()=>{
   }
   assert.ok(checked>1000);
 });
+
+test('all small signed and unsigned operand intervals have exact extrema and minimal width',()=>{
+  let admitted=0,rejected=0,cases=0;
+  for(const signed of [false,true])for(let bits=1;bits<=4;bits++){
+    const lo=signed?-(2**(bits-1)):0,hi=signed?2**(bits-1)-1:2**bits-1;
+    const ranges=[];
+    for(let l=lo;l<=hi;l++)for(let h=l;h<=hi;h++)
+      ranges.push({min:BigInt(l),max:BigInt(h)});
+    for(const left of ranges)for(const right of ranges)for(const operation of ['add','sub','mul']){
+      // Enumerate the concrete Cartesian product, not the interval formulas.
+      let min=null,max=null;
+      for(let x=left.min;x<=left.max;x++)for(let y=right.min;y<=right.max;y++){
+        const v=operation==='add'?x+y:operation==='sub'?x-y:x*y;
+        if(min===null||v<min)min=v;
+        if(max===null||v>max)max=v;
+      }
+      const cfg={target:signed?'asic':'fpga',operation,left,right,signed,referenceBits:bits};
+      cases++;
+      if(min<BigInt(lo)||max>BigInt(hi)){
+        assert.throws(()=>proveNarrowArithmetic(cfg),/overflow/);
+        rejected++;continue;
+      }
+      const result=proveNarrowArithmetic(cfg);
+      assert.equal(BigInt(result.range.min),min);
+      assert.equal(BigInt(result.range.max),max);
+      let width=1;
+      while(min<(signed?-(1n<<BigInt(width-1)):0n)||
+        max>(1n<<BigInt(signed?width-1:width))-1n)width++;
+      assert.equal(result.resultBits,width);
+      admitted++;
+    }
+  }
+  assert.equal(cases,119406);
+  assert.equal(admitted,28292);
+  assert.equal(rejected,91114);
+});

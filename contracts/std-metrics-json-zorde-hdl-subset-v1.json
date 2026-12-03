@@ -15,7 +15,8 @@
     "zorde_zigzag31_scalar": "NOT_EXECUTED",
     "json_dynamic_value_tree": "CAPABILITY_REVIEW_REQUIRED",
     "zorde_dynamic_frames": "CAPABILITY_REVIEW_REQUIRED",
-    "metrics_dynamic_snapshots": "CAPABILITY_REVIEW_REQUIRED"
+    "metrics_dynamic_snapshots": "CAPABILITY_REVIEW_REQUIRED",
+    "zorde_varuint31_octet_scalar": "NOT_EXECUTED"
   },
   "scalar_reference_vectors": {
     "counter_add": [
@@ -48,6 +49,54 @@
         "additional": 1,
         "ceiling": 2147483647,
         "result": -1
+      },
+      {
+        "current": -1,
+        "additional": 1,
+        "ceiling": 2,
+        "result": -1
+      },
+      {
+        "current": 0,
+        "additional": -1,
+        "ceiling": 2,
+        "result": -1
+      },
+      {
+        "current": 0,
+        "additional": 0,
+        "ceiling": -1,
+        "result": -1
+      },
+      {
+        "current": 0,
+        "additional": 0,
+        "ceiling": 0,
+        "result": 0
+      },
+      {
+        "current": 1,
+        "additional": 0,
+        "ceiling": 0,
+        "result": -1
+      },
+      {
+        "current": 0,
+        "additional": 0,
+        "ceiling": 2147483648,
+        "result": -1
+      },
+      {
+        "current": 2147483646,
+        "additional": 1,
+        "ceiling": 2147483647,
+        "result": 2147483647
+      },
+      {
+        "current": 2147483646,
+        "additional": 2,
+        "ceiling": 2147483647,
+        "result": -1
       }
     ],
     "gauge_set": [
@@ -61,6 +110,42 @@
         "value": 4,
         "minimum": -1,
         "maximum": 3,
+        "result": false
+      },
+      {
+        "value": 3,
+        "minimum": -1,
+        "maximum": 3,
+        "result": true
+      },
+      {
+        "value": -2,
+        "minimum": -1,
+        "maximum": 3,
+        "result": false
+      },
+      {
+        "value": 0,
+        "minimum": 1,
+        "maximum": -1,
+        "result": false
+      },
+      {
+        "value": 7,
+        "minimum": 7,
+        "maximum": 7,
+        "result": true
+      },
+      {
+        "value": 6,
+        "minimum": 7,
+        "maximum": 7,
+        "result": false
+      },
+      {
+        "value": 8,
+        "minimum": 7,
+        "maximum": 7,
         "result": false
       }
     ],
@@ -87,6 +172,48 @@
         "sample": -1,
         "bound0": 5,
         "bound1": 10,
+        "result": -1
+      },
+      {
+        "sample": 0,
+        "bound0": 0,
+        "bound1": 1,
+        "result": 0
+      },
+      {
+        "sample": 5,
+        "bound0": 5,
+        "bound1": 10,
+        "result": 0
+      },
+      {
+        "sample": 10,
+        "bound0": 5,
+        "bound1": 10,
+        "result": 1
+      },
+      {
+        "sample": 11,
+        "bound0": 5,
+        "bound1": 10,
+        "result": 2
+      },
+      {
+        "sample": 0,
+        "bound0": -1,
+        "bound1": 1,
+        "result": -1
+      },
+      {
+        "sample": 5,
+        "bound0": 5,
+        "bound1": 5,
+        "result": -1
+      },
+      {
+        "sample": 5,
+        "bound0": 6,
+        "bound1": 5,
         "result": -1
       }
     ],
@@ -126,6 +253,18 @@
       {
         "value": 2147483647,
         "result": 5
+      },
+      {
+        "value": 2097151,
+        "result": 3
+      },
+      {
+        "value": 268435455,
+        "result": 4
+      },
+      {
+        "value": 2147483648,
+        "result": -1
       }
     ],
     "zigzag31": [
@@ -152,8 +291,17 @@
       {
         "value": -1073741825,
         "result": -1
+      },
+      {
+        "value": 1073741824,
+        "result": -1
       }
     ]
   },
-  "guest_evidence": null
+  "guest_evidence": null,
+  "portable_scalar_contract": {
+    "path": "contracts/std-metrics-json-zorde-source-v1.json",
+    "git_blob_sha": "d6c42ddc36c1f404e7b8a6c0f2b65cfd637bd23b",
+    "execution": "SOURCE_ONLY_NOT_EXECUTED"
+  }
 }
