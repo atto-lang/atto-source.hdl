@@ -26,3 +26,13 @@ logs each completed profile, executes the mutant controls before capacity 8,
 and gives that largest solver obligation 570 seconds (600-second external
 limit). A timeout is still a hard failure; no proof or simulation is skipped.
 Local exact updated replay passes syntax and the 12,756-cycle vector checks.
+
+The explicit-pointer SMT model separately proves that tail=(head+count) mod
+capacity and the bounds invariant are maintained by the abstract transition,
+including synchronous reset, with integer payloads and six representative
+capacities. It also proves retained sequence and append position, and stalled
+output stability. The reset invariant is established independently of memory
+contents; reset does not physically erase memory. The proof is inductive for
+this abstract model, not an unbounded proof of the SystemVerilog. Local libz3
+replay on the exact model blob: 36 UNSAT, 6 SAT controls. The full bounded RTL
+equivalence gate remains mandatory.
