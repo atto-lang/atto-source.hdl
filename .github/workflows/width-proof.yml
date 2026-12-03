@@ -44,3 +44,15 @@ jobs:
           cat "$RUNNER_TEMP/interval.log"
           test ! -s "$RUNNER_TEMP/interval.err"
           test "$(cat "$RUNNER_TEMP/interval.log")" = "$(printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat)"
+
+      - name: Exact checked-narrowing bit-vector transcript
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters tests/formal/checked-narrowing.smt2)" = c2bfabb010cfe9baab1e2194c21bf519472702ed
+          timeout 90s z3 -smt2 tests/formal/checked-narrowing.smt2 > "$RUNNER_TEMP/narrow.log" 2> "$RUNNER_TEMP/narrow.err"
+          test ! -s "$RUNNER_TEMP/narrow.err"
+          for width in 8 16 32 64 128; do
+            printf '%s\n' unsat unsat unsat unsat unsat unsat sat sat
+          done > "$RUNNER_TEMP/narrow.expected"
+          diff -u "$RUNNER_TEMP/narrow.expected" "$RUNNER_TEMP/narrow.log"
+          cat "$RUNNER_TEMP/narrow.log"
