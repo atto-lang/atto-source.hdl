@@ -1,0 +1,45 @@
+name: Synchronous FIFO reference proof (model only)
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fifo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
+      - name: Verify exact source and proof files
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          test "$(git hash-object --no-filters tests/formal/fifo.smt2)" = 85789444caed508412954b1940ad44611d8901a1
+          test "$(git hash-object --no-filters tests/formal/fifo.mjs)" = c8acbcf739895ce3afb2d25f5d8939e4c15bc713
+          test "$(git hash-object --no-filters tests/formal/fifo.test.mjs)" = 5ba39df64bb711a18740fcc0c487ccaba4a83262
+      - name: Replay FIFO proof and overflow controls
+        run: |
+          set -euo pipefail
+          z3 --version
+          timeout 120s z3 -smt2 tests/formal/fifo.smt2 > "$RUNNER_TEMP/fifo.log" 2> "$RUNNER_TEMP/fifo.err"
+          test ! -s "$RUNNER_TEMP/fifo.err"
+          for cap in 1 2 3 4 8 16; do
+            printf '%s\n' unsat unsat unsat unsat unsat unsat sat
+          done > "$RUNNER_TEMP/fifo.expected"
+          diff -u "$RUNNER_TEMP/fifo.expected" "$RUNNER_TEMP/fifo.log"
+          cat "$RUNNER_TEMP/fifo.log"
+      - name: Execute native Node reference refinement
+        run: node --test tests/formal/fifo.test.mjs
