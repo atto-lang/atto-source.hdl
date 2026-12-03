@@ -31,7 +31,14 @@ jobs:
       - name: Install required RTL simulator
         run: |
           sudo apt-get update
-          sudo apt-get install -y iverilog
+          sudo apt-get install -y iverilog z3
           command -v iverilog
           command -v vvp
       - run: npm test
+      - name: Exact interval-extrema SMT transcript
+        run: |
+          set -euo pipefail
+          timeout 90s z3 -smt2 tests/formal/interval-extrema.smt2 > "$RUNNER_TEMP/interval.log" 2> "$RUNNER_TEMP/interval.err"
+          cat "$RUNNER_TEMP/interval.log"
+          test ! -s "$RUNNER_TEMP/interval.err"
+          test "$(cat "$RUNNER_TEMP/interval.log")" = "$(printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat)"
