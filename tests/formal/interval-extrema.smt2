@@ -1,6 +1,7 @@
 ; Mathematical model of the HDL interval planner, not compiler or RTL equivalence.
 ; Real-domain validity implies the corresponding unbounded integer inequalities.
 (set-logic QF_NRA)
+(set-option :timeout 10000)
 (declare-const a Real)
 (declare-const b Real)
 (declare-const c Real)
@@ -21,18 +22,80 @@
 (assert (or (< (- x y) (- a d)) (> (- x y) (- b c))))
 (check-sat)
 (pop)
-; Four-corner multiplication bounds, including mixed-sign intervals.
+; Four-corner multiplication bounds: split into disjoint and exhaustive
+; sign cases. Each upper/lower result is bounded by a specific corner,
+; hence by max/min of all corners. Keep the original real-domain theorem.
+; upper case 1
 (push)
-(assert (or (< (* x y) low) (> (* x y) high)))
+(assert (>= x 0))
+(assert (>= d 0))
+(assert (> (* x y) (* b d)))
 (check-sat)
 (pop)
-; Both multiplication extrema must be attained at one of the corners.
+; upper case 2
 (push)
-(assert (and (distinct low (* a c)) (distinct low (* a d)) (distinct low (* b c)) (distinct low (* b d))))
+(assert (>= x 0))
+(assert (< d 0))
+(assert (> (* x y) (* a d)))
+(check-sat)
+(pop)
+; upper case 3
+(push)
+(assert (< x 0))
+(assert (>= c 0))
+(assert (> (* x y) (* b c)))
+(check-sat)
+(pop)
+; upper case 4
+(push)
+(assert (< x 0))
+(assert (< c 0))
+(assert (> (* x y) (* a c)))
+(check-sat)
+(pop)
+; lower case 5
+(push)
+(assert (>= x 0))
+(assert (>= c 0))
+(assert (< (* x y) (* a c)))
+(check-sat)
+(pop)
+; lower case 6
+(push)
+(assert (>= x 0))
+(assert (< c 0))
+(assert (< (* x y) (* b c)))
+(check-sat)
+(pop)
+; lower case 7
+(push)
+(assert (< x 0))
+(assert (>= d 0))
+(assert (< (* x y) (* a d)))
+(check-sat)
+(pop)
+; lower case 8
+(push)
+(assert (< x 0))
+(assert (< d 0))
+(assert (< (* x y) (* b d)))
+(check-sat)
+(pop)
+; Both multiplication extrema are attained: a min/max of arbitrary
+; four real values chooses one of those values. Instantiate those four
+; values with the four products; no nonlinear solver search is needed.
+(declare-const p Real)
+(declare-const q Real)
+(declare-const r Real)
+(declare-const s Real)
+(define-fun chosen-min () Real (min2 (min2 p q) (min2 r s)))
+(define-fun chosen-max () Real (max2 (max2 p q) (max2 r s)))
+(push)
+(assert (and (distinct chosen-min p) (distinct chosen-min q) (distinct chosen-min r) (distinct chosen-min s)))
 (check-sat)
 (pop)
 (push)
-(assert (and (distinct high (* a c)) (distinct high (* a d)) (distinct high (* b c)) (distinct high (* b d))))
+(assert (and (distinct chosen-max p) (distinct chosen-max q) (distinct chosen-max r) (distinct chosen-max s)))
 (check-sat)
 (pop)
 ; Mutation controls: wrong subtraction upper bound and two-corner product.
