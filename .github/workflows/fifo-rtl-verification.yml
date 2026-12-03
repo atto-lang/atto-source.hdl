@@ -1,0 +1,53 @@
+name: Experimental FIFO RTL verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fifo-rtl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install RTL tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iverilog yosys z3
+          iverilog -V
+          yosys -V
+          z3 --version
+      - name: Verify exact inputs
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          test "$(git hash-object --no-filters rtl/atto_fifo.sv)" = 9d87d8bdb3b7bc6bb890ef9e941a0aa6016b852f
+          test "$(git hash-object --no-filters tests/formal/fifo-miter.sv)" = 62a1c5f93d0ebb1f31dc77c09f880a8d006f983d
+          test "$(git hash-object --no-filters tests/formal/fifo-rtl-replay.mjs)" = cb892da3c3fc092620fe98c6bed8afebf828b782
+          test "$(git hash-object --no-filters src/formal-proof-result.mjs)" = 79134ff60853356cc0dc9ae9e13ede8319464209
+          test "$(git hash-object --no-filters tests/formal/fifo.mjs)" = c8acbcf739895ce3afb2d25f5d8939e4c15bc713
+          test "$(git hash-object --no-filters tests/formal/fifo-explicit-pointer.smt2)" = 93c79d2dcd282e4166650e4cd79501a66471fefa
+      - name: Explicit pointer/reset model proof
+        run: |
+          set -euo pipefail
+          timeout 120s z3 -smt2 tests/formal/fifo-explicit-pointer.smt2 > "$RUNNER_TEMP/pointers.log" 2> "$RUNNER_TEMP/pointers.err"
+          test ! -s "$RUNNER_TEMP/pointers.err"
+          for cap in 1 2 3 4 8 16; do
+            printf '%s\n' unsat unsat unsat unsat unsat unsat sat
+          done > "$RUNNER_TEMP/pointers.expected"
+          diff -u "$RUNNER_TEMP/pointers.expected" "$RUNNER_TEMP/pointers.log"
+          cat "$RUNNER_TEMP/pointers.log"
+      - name: RTL and netlist simulation, bounded SAT and negative mutants
+        run: node tests/formal/fifo-rtl-replay.mjs
