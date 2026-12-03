@@ -101,6 +101,9 @@ function prepareHardwareSource(source) {
       const start=i++;
       while(i<source.length&&isPart(source[i]))i++;
       const word=source.slice(start,i);
+      // Both strict and ordinary compilation share this trivia-aware admission.
+      if(word==='unsafe') fail('E_UNSAFE_UNSUPPORTED',{offset:start},
+        'unsafe effects and native grants are unavailable in RTL source');
       // Detect an active sync-task header even when an earlier scalar-only
       // token (for example a mutable initializer '=') would stop lexing.
       // Only adjacent identifiers separated by trivia count, not literals,
