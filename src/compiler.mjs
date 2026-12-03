@@ -101,6 +101,9 @@ function prepareHardwareSource(source) {
       const start=i++;
       while(i<source.length&&isPart(source[i]))i++;
       const word=source.slice(start,i);
+      // Both strict and ordinary compilation share this trivia-aware admission.
+      if(word==='unsafe') fail('E_UNSAFE_UNSUPPORTED',{offset:start},
+        'unsafe effects and native grants are unavailable in RTL source');
       // Detect an active sync-task header even when an earlier scalar-only
       // token (for example a mutable initializer '=') would stop lexing.
       // Only adjacent identifiers separated by trivia count, not literals,
@@ -146,8 +149,6 @@ function lexMasked(source,masked){
   for(const m of masked.matchAll(re)) {
     const value=m[0];
     if(/^\s+$/.test(value)) continue;
-    if(value==='unsafe') fail('E_UNSAFE_UNSUPPORTED',{offset:m.index},
-      'unsafe effects and native grants are unavailable in RTL source');
     // Keyword bangs need ASCII whitespace after the complete suffix.
     const at=m.index+value.length;
     if(['trap','throw','raise','panic','copy','take','move','borrow','share','pin','drop','pipe','rpipe','stop','expand'].includes(value) &&
@@ -294,9 +295,11 @@ function rejectHybridActorMemory(ts) {
   }
 }
 
-export function parseHardwareSource(source) {
+export function parseHardwareSource(source) { return parseHardwareSourceProfile(source, false); }
+function parseHardwareSourceProfile(source, indexRootOnly) {
   const masked=validatedHardwareSource(source);
   if(isClosedQuantityProfile(masked)){
+    if(indexRootOnly)fail('HDL_INDEX_PROFILE',{offset:0},'closed quantity profile is not indexed');
     const value=foldClosedQuantity(masked,fail,source);
     return admitProgram({name:'main',params:[],returnWidth:64,signed:true,expression:{kind:'constant',width:64,decimal:value.toString()}});
   }
@@ -312,6 +315,7 @@ export function parseHardwareSource(source) {
   // unchecked import, or synthetic hardware module.
   let hasNamespace=false;
   if(peek().value==='use'){
+    if(indexRootOnly)fail('HDL_INDEX_PROFILE',peek(),'namespace identity is not exported by this profile');
     take();expect('namespace');ident();expect(';');
     hasNamespace=true;
   }
@@ -321,6 +325,7 @@ export function parseHardwareSource(source) {
   // Public file exports can surround the single scalar declaration. No package linker.
   const fileExports=new Set();
   function fileExport() {
+    if(indexRootOnly)fail('HDL_INDEX_PROFILE',peek(),'file export metadata is not indexed');
     const at=expect('export');expect('pub');
     if(peek().value==='[') {
       take();expect('pkg');expect(']');
@@ -473,6 +478,8 @@ export function compileStrictSource(source){
   return {program,systemVerilog:emitSystemVerilog(program)};
 }
 export function compileSource(source){const program=parseHardwareSource(source);return {program,systemVerilog:emitSystemVerilog(program)};}
+// Checked unsigned root profile only; ordinary compiler admission is unchanged.
+export function compileIndexDeclarationSource(source){const program=parseHardwareSourceProfile(source,true);return {program,systemVerilog:emitSystemVerilog(program)};}
 // Opt-in closed public provider profile. The host must authenticate manifest
 // and inventory before calling. Nonnegative signed-int literals are exactly
 // representable as u64 RTL; negative values and other signed operations are

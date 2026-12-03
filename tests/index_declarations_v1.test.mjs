@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {mkdtempSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {compileSource} from '../src/compiler.mjs';
+import {emitIndexDeclarations,validIndexUnit} from '../src/index_declarations_v1.mjs';
+const source='pub fnc add8(u8 a, u8 b): u8 {\n    return a + b;\n}\n';
+const rows=s=>s.trimEnd().split('\n').map(JSON.parse);
+test('checked declaration facts preserve exact widths and RTL',()=>{
+  const before=compileSource(source).systemVerilog;
+  const unit='src/日本😀/a "b';
+  const [h,f,...p]=rows(emitIndexDeclarations(source,unit));
+  assert.equal(h.unit,unit);
+  assert.equal(h.source_sha256,createHash('sha256').update(source).digest('hex'));
+  assert.deepEqual([f.id,f.ret,f.coverage,f.line],['add8/2','u8','partial',0]);
+  assert.deepEqual(p.map(x=>[x.id,x.type,x.param_index]),[['add8/2#a@0','u8',0],['add8/2#b@0','u8',1]]);
+  assert.equal(compileSource(source).systemVerilog,before);
+  for(let w=1;w<=64;w++){
+    const s='fnc f(u'+w+' x): u'+w+' { return x; }';
+    const [,,p]=rows(emitIndexDeclarations(s,'logical'));
+    assert.equal(p.type,'u'+w);
+  }
+});
+test('root-only facts fail closed without restricting ordinary namespace compile',()=>{
+  const namespaced='use namespace example;\n'+source;
+  assert.ok(compileSource(namespaced).systemVerilog);
+  for(const s of [namespaced,'export pub fnc add8;\n'+source,
+    'fnc f(u8 a): u8 { return missing; }','fnc f(u8 a,u16 b): u8 { return a+b; }',
+    'fnc f(u8 a): u8 { return a; } fnc g(u8 a):u8{return a;}',
+    'fnc main(): int { return 42; }','\ufeff'+source,source+'\0'])
+    assert.throws(()=>emitIndexDeclarations(s,'unit'));
+});
+test('canonical logical key exhaustive scalar agreement',()=>{
+  for(let cp=0;cp<=0x10ffff;cp++){
+    const s='a'+String.fromCodePoint(cp)+'b';
+    const expected=!(cp<=31||(cp>=127&&cp<=159)||(cp>=0xd800&&cp<=0xdfff)||cp===58||cp===92);
+    if(validIndexUnit(s)!==expected)throw new Error('mismatch U+'+cp.toString(16));
+  }
+  for(const s of ['','/a','a/','a//b','.','..','a/../b','a/./b'])assert.equal(validIndexUnit(s),false);
+  for(const s of ['main.ores','src/日本😀','logical','a'.repeat(4096),'a"b'])assert.equal(validIndexUnit(s),true);
+});
+test('real CLI exact source and fail closed output',()=>{
+  const d=mkdtempSync(join(tmpdir(),'hdl-index-'));
+  try{
+    const input=join(d,'test.atto'),rtl=join(d,'test.sv');
+    const cli=(...args)=>spawnSync(process.execPath,['bin/oreslang-hdl.mjs',...args],{encoding:'utf8',timeout:15000});
+    writeFileSync(input,source);
+    const a=cli(input,rtl);assert.equal(a.status,0,a.stderr);
+    const out=cli('--index-facts-v1',input,'日本😀');
+    assert.equal(out.status,0,out.stderr);
+    assert.equal(out.stdout,emitIndexDeclarations(source,'日本😀'));
+    assert.equal(readFileSync(rtl,'utf8'),compileSource(source).systemVerilog);
+    for(const bad of [Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),Buffer.from(source)]),Buffer.from([255]),Buffer.from('fnc f(u8 a): u8{return missing;}')]){
+      writeFileSync(input,bad);
+      const denied=cli('--index-facts-v1',input,'logical');
+      assert.notEqual(denied.status,0);assert.equal(denied.stdout,'');
+    }
+  }finally{rmSync(d,{recursive:true,force:true});}
+});
