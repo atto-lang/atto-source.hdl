@@ -28,10 +28,31 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-      - name: Install required RTL simulator
+      - name: Install required RTL simulation, synthesis and SMT tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y iverilog
+          sudo apt-get install -y iverilog yosys z3
           command -v iverilog
           command -v vvp
+          command -v yosys
+          command -v z3
       - run: npm test
+      - name: Exact interval-extrema SMT transcript
+        run: |
+          set -euo pipefail
+          timeout 90s z3 -smt2 tests/formal/interval-extrema.smt2 > "$RUNNER_TEMP/interval.log" 2> "$RUNNER_TEMP/interval.err"
+          cat "$RUNNER_TEMP/interval.log"
+          test ! -s "$RUNNER_TEMP/interval.err"
+          test "$(cat "$RUNNER_TEMP/interval.log")" = "$(printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat)"
+
+      - name: Exact checked-narrowing bit-vector transcript
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters tests/formal/checked-narrowing.smt2)" = c2bfabb010cfe9baab1e2194c21bf519472702ed
+          timeout 90s z3 -smt2 tests/formal/checked-narrowing.smt2 > "$RUNNER_TEMP/narrow.log" 2> "$RUNNER_TEMP/narrow.err"
+          test ! -s "$RUNNER_TEMP/narrow.err"
+          for width in 8 16 32 64 128; do
+            printf '%s\n' unsat unsat unsat unsat unsat unsat sat sat
+          done > "$RUNNER_TEMP/narrow.expected"
+          diff -u "$RUNNER_TEMP/narrow.expected" "$RUNNER_TEMP/narrow.log"
+          cat "$RUNNER_TEMP/narrow.log"

@@ -33,3 +33,13 @@ test('never confuse process errors and timeouts with formal counterexamples',()=
     assert.throws(()=>requireYosysSatResult(run(equivalent?passed:cex,overrides),equivalent),
       /did not complete cleanly/);
 });
+
+test('reject embedded, stderr-only and malformed SAT witnesses',()=>{
+  for(const [witness,equivalent] of [[passed,true],[cex,false]]){
+    for(const malformed of ['WARNING: '+witness,witness+' (quoted)', 'echo "'+witness+'"',witness+'\r'])
+      assert.throws(()=>requireYosysSatResult(run(malformed),equivalent),/proof witness/);
+    assert.throws(()=>requireYosysSatResult(run('',{stderr:witness}),equivalent),/proof witness/);
+    assert.throws(()=>requireYosysSatResult(run(witness,{stderr:'quoted '+witness}),equivalent),/proof witness/);
+    assert.equal(requireYosysSatResult(run('Solving...\r\n  '+witness+' \r\n'),equivalent),true);
+  }
+});
