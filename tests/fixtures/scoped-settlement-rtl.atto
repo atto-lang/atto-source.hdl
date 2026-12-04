@@ -1,0 +1,7 @@
+// Bounded hardware profile: only bit zero of each input is significant.
+// Output 0=deny, 1=Ack, 2=Term. Not general actor or receipt semantics.
+pub fnc settlement(u2 lo, u2 hi, u2 scope_ok, u2 result_ok, u2 dead_ok): u2 {
+  return (lo & (hi ^^ 1) & scope_ok & result_ok & 1) |
+    ((hi & (lo ^^ 1) & scope_ok & dead_ok & 1) +
+     (hi & (lo ^^ 1) & scope_ok & dead_ok & 1));
+}
