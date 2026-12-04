@@ -211,6 +211,17 @@ function lexMasked(source,masked){
     if(value==='actor')
       while(actorDeclIndex>=0 && ACTOR_MODIFIERS.has(tokens[actorDeclIndex].value))
         actorDeclIndex--;
+    // Forward actor headers and actor-targeted contracts are metadata in
+    // hosted compilers, never authority to emit combinational RTL.
+    if(value==='actor' && tokens[actorDeclIndex]?.value==='declare')
+      fail('HDL_ACTOR_SIGNATURE_UNSUPPORTED',{offset:m.index},
+        'declared actor signature requires hosted nominal binding; no RTL fallback');
+    if(value==='actor' && tokens.at(-1)?.value==='for' &&
+       tokens.at(-3)?.value==='contract' &&
+       (tokens.at(-4)?.value==='define' ||
+        (tokens.at(-4)?.value==='pub' && tokens.at(-5)?.value==='define')))
+      fail('HDL_ACTOR_SIGNATURE_UNSUPPORTED',{offset:m.index},
+        'actor-targeted contract requires hosted nominal binding; no RTL fallback');
     if(value==='actor' && tokens[actorDeclIndex]?.value==='define')
       fail('HDL_ACTOR_MEMORY_UNSUPPORTED',{offset:m.index},
         'nominal actor declarations require Ref32 and lifecycle lowering; no RTL fallback');
