@@ -102,3 +102,52 @@ test('bounded compiler expression/lineage oracle across all unsigned widths',()=
   }
   assert.deepEqual([cases,reads,edges,dedupWitness],[5376,9344,6912,2176]);
 });
+
+test('all unsigned bitwise and arithmetic lineage compositions preserve occurrence order',()=>{
+  // Independent source-leaf oracle, not the compiler AST or sidecar traversal.
+  const atoms=[['a',['a']],['b',['b']],['0',[]]];
+  const ops=['+','-','&','|','^^'];
+  const triples=[['a','b','0'],['b','a','b'],['a','a','a']];
+  const leaf=x=>x==='0'?[]:[x];
+  const domain=[];
+  for(const op of ops)for(const [a,ra] of atoms)for(const [b,rb] of atoms)
+    domain.push([a+op+b,[...ra,...rb]]);
+  for(const op of ops)for(const other of ops)for(const [a,b,c] of triples){
+    const expected=[...leaf(a),...leaf(b),...leaf(c)];
+    domain.push(['('+a+op+b+')'+other+c,expected]);
+    domain.push([a+op+'('+b+other+c+')',expected]);
+  }
+  for(const [a,ra] of atoms)for(const [b,rb] of atoms)
+    domain.push(['Integer.bitXor('+a+','+b+')',[...ra,...rb]]);
+  let cases=0;
+  for(let w=1;w<=64;w++)for(const [expr,expected] of domain){
+    const t='u'+w, id='f/2';
+    const s='fnc f('+t+' a,'+t+' b):'+t+' {return '+expr+';}';
+    const before=compileSource(s).systemVerilog;
+    const facts=rows(emitIndexDeclarations(s,'logical'));
+    const keys=expected.map(x=>id+'#'+x+'@0');
+    assert.deepEqual(facts.filter(x=>x.kind==='ref').map(x=>x.binding),keys);
+    assert.deepEqual(facts.filter(x=>x.kind==='flow').map(x=>[x.src,x.dst,x.rel]),
+      [...new Set(keys)].map(src=>[src,id+'#return','DERIVED_FROM']));
+    assert.equal(facts.find(x=>x.kind==='function').coverage,'partial');
+    assert.equal(compileSource(s).systemVerilog,before);
+    cases++;
+  }
+  assert.equal(cases,13056);
+});
+
+test('deepest admitted unsigned tree exports every read; over-limit tree refuses',()=>{
+  for(const w of [1,8,32,64]){
+    const t='u'+w;
+    const source=n=>'fnc f('+t+' a):'+t+' {return '+Array(n).fill('a').join('+')+';}';
+    const admitted=source(64);
+    const before=compileSource(admitted).systemVerilog;
+    const facts=rows(emitIndexDeclarations(admitted,'logical'));
+    assert.equal(facts.filter(x=>x.kind==='ref').length,64);
+    assert.deepEqual(facts.filter(x=>x.kind==='flow').map(x=>[x.src,x.dst,x.rel]),
+      [['f/1#a@0','f/1#return','DERIVED_FROM']]);
+    assert.equal(compileSource(admitted).systemVerilog,before);
+    assert.throws(()=>compileSource(source(65)),e=>e.code==='HDL_DEPTH');
+    assert.throws(()=>emitIndexDeclarations(source(65),'logical'),e=>e.code==='HDL_DEPTH');
+  }
+});
