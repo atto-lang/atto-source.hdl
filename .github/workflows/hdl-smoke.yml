@@ -65,6 +65,8 @@ jobs:
           set -euo pipefail
           node tests/rtl-formal-equivalence.mjs | tee /tmp/rtl-formal.log
           grep -Fx 'HDL_SAT_EQUIVALENCE_PASS: 30 complete-width proofs; 1 mutated RTL counterexample' /tmp/rtl-formal.log
+      - name: Prove bounded settlement hardware semantics
+        run: node tests/scoped-settlement-rtl.mjs
       - name: Record exact-head, job-attempt and tool-version-bound evidence
         shell: bash
         env:
