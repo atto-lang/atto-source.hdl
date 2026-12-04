@@ -62,6 +62,7 @@ function prepareHardwareSource(source) {
   const blank=(start,end)=>masked.fill(' ',start,end);
   let previous='';
   let syncOffset=-1;
+  const headerWords=[];
   const isStart=c=>c!==undefined&&/[A-Za-z_]/.test(c);
   const isPart=c=>c!==undefined&&/[A-Za-z0-9_]/.test(c);
   const lineEnd=c=>c===undefined||c==='\n'||c==='\r'||c==='\u0085'||c==='\u2028'||c==='\u2029';
@@ -95,12 +96,26 @@ function prepareHardwareSource(source) {
         if(next===quote){closed=true;break;}
       }
       if(!closed)fail('HDL_TOKEN',{offset:start},'unterminated source literal');
-      previous='literal';syncOffset=-1;continue;
+      previous='literal';syncOffset=-1;headerWords.length=0;continue;
     }
     if(isStart(c)){
       const start=i++;
       while(i<source.length&&isPart(source[i]))i++;
       const word=source.slice(start,i);
+      // Shared ordinary/strict admission. Comments are trivia, literals
+      // and punctuation break the declaration-word sequence.
+      if(word==='actor'){
+        let j=headerWords.length-1;
+        while(j>=0&&ACTOR_MODIFIERS.has(headerWords[j]))j--;
+        if(headerWords[j]==='declare' ||
+           (headerWords.at(-1)==='for' && headerWords.at(-3)==='contract' &&
+            (headerWords.at(-4)==='define' ||
+             (headerWords.at(-4)==='pub'&&headerWords.at(-5)==='define'))))
+          fail('HDL_ACTOR_SIGNATURE_UNSUPPORTED',{offset:start},
+            'hosted actor signature requires nominal binding; no RTL fallback');
+      }
+      headerWords.push(word);
+      if(headerWords.length>16)headerWords.shift();
       // Both strict and ordinary compilation share this trivia-aware admission.
       if(word==='unsafe') fail('E_UNSAFE_UNSUPPORTED',{offset:start},
         'unsafe effects and native grants are unavailable in RTL source');
@@ -117,7 +132,7 @@ function prepareHardwareSource(source) {
           'Topic.try_publish needs checked actor authority, share! and typed Result receipt lowering; not supported by RTL');
       previous='id';continue;
     }
-    previous=c==='.'?'.':'other';syncOffset=-1;i++;
+    previous=c==='.'?'.':'other';syncOffset=-1;headerWords.length=0;i++;
   }
   return masked.join('');
 }
