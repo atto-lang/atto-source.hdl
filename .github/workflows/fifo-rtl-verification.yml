@@ -51,3 +51,9 @@ jobs:
           cat "$RUNNER_TEMP/pointers.log"
       - name: RTL and netlist simulation, bounded SAT and negative mutants
         run: node tests/formal/fifo-rtl-replay.mjs
+      - name: Independent FIFO lanes under asymmetric backpressure
+        run: |
+          set -euo pipefail
+          iverilog -g2012 -s fifo_independent_lanes_tb -o "$RUNNER_TEMP/fifo-independent" rtl/atto_fifo.sv tests/formal/fifo-independent-lanes-tb.sv
+          vvp "$RUNNER_TEMP/fifo-independent" | tee "$RUNNER_TEMP/fifo-independent.log"
+          grep -Fx 'FIFO_INDEPENDENT_LANES_PASS peer_records=64' "$RUNNER_TEMP/fifo-independent.log"
