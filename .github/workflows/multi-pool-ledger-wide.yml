@@ -1,0 +1,33 @@
+name: Wide HDL receipt ledger regression
+on:
+  pull_request:
+    paths:
+      - 'rtl/atto_multi_pool_ledger.sv'
+      - 'tests/formal/multi-pool-ledger-wide-tb.sv'
+      - '.github/workflows/multi-pool-ledger-wide.yml'
+permissions:
+  contents: read
+jobs:
+  rtl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require local head
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: test "$HEAD_REPO" = "$GITHUB_REPOSITORY"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Execute full-width RTL regression
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iverilog
+          iverilog -g2012 -s wide_ledger_tb -o /tmp/ledger rtl/atto_multi_pool_ledger.sv tests/formal/multi-pool-ledger-wide-tb.sv
+          vvp /tmp/ledger | tee /tmp/ledger.log
+          grep -Fx 'HDL_WIDE_LEDGER_PASS checks=15' /tmp/ledger.log
