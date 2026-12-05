@@ -1,0 +1,47 @@
+name: Clocked continuation pin reference refinement
+on:
+  pull_request:
+    paths: ['formal/continuation_pin_reference.sv', 'formal/generate-pin-reference-replay.mjs', '.github/workflows/continuation-pin-clocked-reference.yml']
+  push:
+    paths: ['formal/continuation_pin_reference.sv', 'formal/generate-pin-reference-replay.mjs', '.github/workflows/continuation-pin-clocked-reference.yml']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Replay reachable edges in clocked reference and synthesized netlist
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          test "$(git hash-object formal/continuation_pin_reference.sv)" = f5e3ec87f5c40f175dc9fbace87e307528c0b35f
+          test "$(git hash-object formal/generate-pin-reference-replay.mjs)" = 24709364f170a936f059e2ac7bf62c3cc0bdcff2
+          sudo apt-get update -qq
+          sudo apt-get install -y iverilog yosys
+          node formal/generate-pin-reference-replay.mjs "$RUNNER_TEMP/tb.sv" | tee "$RUNNER_TEMP/corpus"
+          grep -Fx 'RTL_CORPUS states=104 edges=1768 stutters=1580 max_depth=14' "$RUNNER_TEMP/corpus"
+          iverilog -g2012 -s tb -o "$RUNNER_TEMP/rtl" formal/continuation_pin_reference.sv "$RUNNER_TEMP/tb.sv"
+          timeout 90 vvp "$RUNNER_TEMP/rtl" | tee "$RUNNER_TEMP/rtl.out"
+          grep -Fx 'RTL_PIN_PASS states=104 edges=1768 stutters=1580 max_depth=14' "$RUNNER_TEMP/rtl.out"
+          yosys -Q -p "read_verilog -sv formal/continuation_pin_reference.sv; synth -top continuation_pin_reference; check -assert; write_verilog $RUNNER_TEMP/net.v"
+          iverilog -g2012 -s tb -o "$RUNNER_TEMP/net" "$RUNNER_TEMP/net.v" "$RUNNER_TEMP/tb.sv"
+          timeout 90 vvp "$RUNNER_TEMP/net" | tee "$RUNNER_TEMP/net.out"
+          grep -Fx 'RTL_PIN_PASS states=104 edges=1768 stutters=1580 max_depth=14' "$RUNNER_TEMP/net.out"
+          for mutant in 1 2; do
+            iverilog -g2012 -D MUTANT=$mutant -s tb -o "$RUNNER_TEMP/mutant" formal/continuation_pin_reference.sv "$RUNNER_TEMP/tb.sv"
+            rc=0
+            timeout 90 vvp "$RUNNER_TEMP/mutant" > "$RUNNER_TEMP/mutant.out" 2>&1 || rc=$?
+            test "$rc" -eq 1
+            grep -F 'MODEL_MISMATCH' "$RUNNER_TEMP/mutant.out"
+            echo "RTL_MUTANT_REJECTED $mutant"
+          done
+          git diff --exit-code HEAD --
