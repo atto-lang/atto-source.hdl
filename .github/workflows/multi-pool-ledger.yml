@@ -1,0 +1,35 @@
+name: Bounded HDL multi-pool ledger
+on:
+  pull_request:
+    paths: ['rtl/atto_multi_pool_ledger.sv','tests/formal/multi-pool-ledger*','.github/workflows/multi-pool-ledger.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rtl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Exact-head simulation and synthesis
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iverilog yosys
+          node tests/formal/multi-pool-ledger-vectors.mjs check
+          node tests/formal/multi-pool-ledger-vectors.mjs vectors > "$RUNNER_TEMP/vectors"
+          iverilog -g2012 -s multi_pool_ledger_tb -o "$RUNNER_TEMP/rtl" rtl/atto_multi_pool_ledger.sv tests/formal/multi-pool-ledger-tb.sv
+          vvp "$RUNNER_TEMP/rtl" +vectors="$RUNNER_TEMP/vectors" | tee "$RUNNER_TEMP/pass"
+          grep -Fx 'HDL_LEDGER_PASS rows=62780' "$RUNNER_TEMP/pass"
+          for m in 1 2 3; do
+            iverilog -g2012 -s multi_pool_ledger_tb -Pmulti_pool_ledger_tb.MUTANT="$m" -o "$RUNNER_TEMP/mutant" rtl/atto_multi_pool_ledger.sv tests/formal/multi-pool-ledger-tb.sv
+            if vvp "$RUNNER_TEMP/mutant" +vectors="$RUNNER_TEMP/vectors" > "$RUNNER_TEMP/mutant.log" 2>&1; then exit 1; fi
+            grep -F LEDGER_MISMATCH "$RUNNER_TEMP/mutant.log"
+          done
+          yosys -Q -p 'read_verilog -sv rtl/atto_multi_pool_ledger.sv; hierarchy -check -top atto_multi_pool_ledger; synth -top atto_multi_pool_ledger; check -assert; stat'
