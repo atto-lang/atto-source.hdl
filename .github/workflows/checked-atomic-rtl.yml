@@ -1,0 +1,34 @@
+name: HDL checked atomic scalar RTL
+on:
+  pull_request:
+    paths: ['rtl/atto_checked_atomic_i64.sv','tests/formal/atomic-step-miter.sv','tests/formal/atomic-rtl-tb.sv','.github/workflows/checked-atomic-rtl.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rtl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Full-width RTL simulation and exhaustive combinational miter
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iverilog yosys
+          iverilog -g2012 -s atomic_rtl_tb -o "$RUNNER_TEMP/atomic" rtl/atto_checked_atomic_i64.sv tests/formal/atomic-rtl-tb.sv
+          vvp "$RUNNER_TEMP/atomic" | tee "$RUNNER_TEMP/atomic.log"
+          grep -Fx 'HDL_ATOMIC_RTL_PASS cases=1694' "$RUNNER_TEMP/atomic.log"
+          yosys -Q -p 'read_verilog -sv rtl/atto_checked_atomic_i64.sv tests/formal/atomic-step-miter.sv; prep -top atomic_step_miter -flatten; sat -verify -prove ok 1 -show-inputs' | tee "$RUNNER_TEMP/proof.log"
+          grep -F 'SAT proof finished - no model found: SUCCESS!' "$RUNNER_TEMP/proof.log"
+          sed 's/if(add_over)/if(1\x27b0)/' rtl/atto_checked_atomic_i64.sv > "$RUNNER_TEMP/mutant.sv"
+          if yosys -Q -p "read_verilog -sv $RUNNER_TEMP/mutant.sv tests/formal/atomic-step-miter.sv; prep -top atomic_step_miter -flatten; sat -verify -prove ok 1 -show-inputs" > "$RUNNER_TEMP/mutation.log" 2>&1; then exit 1; fi
+          grep -F 'SAT proof finished - model found: FAIL!' "$RUNNER_TEMP/mutation.log"
+          echo 'HDL_ATOMIC_MITER_PASS full_width=64 mutation=1'
+          test -z "$(git status --porcelain --untracked-files=all)"
