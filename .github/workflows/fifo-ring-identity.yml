@@ -1,0 +1,28 @@
+name: HDL actual RTL wrapped ring identity
+on:
+  pull_request:
+    paths: ['rtl/atto_fifo.sv','tests/formal/fifo-ring-identity*','.github/workflows/fifo-ring-identity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rtl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install simulator
+        run: sudo apt-get update -qq && sudo apt-get install -y iverilog
+      - name: Actual RTL and mutation
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          node tests/formal/fifo-ring-identity.mjs | tee "$RUNNER_TEMP/rtl"
+          grep -Fx 'HDL_RING_ALL_PASS histories=216 capacities=6' "$RUNNER_TEMP/rtl"
+          grep -Fx 'HDL_RING_MUTATION_PASS detected=1' "$RUNNER_TEMP/rtl"
