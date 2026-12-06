@@ -63,3 +63,8 @@ jobs:
           iverilog -g2012 -s fifo_exhaustive_histories_tb -o "$RUNNER_TEMP/fifo-exhaustive" rtl/atto_fifo.sv tests/formal/fifo-exhaustive-histories-tb.sv
           timeout 180 vvp "$RUNNER_TEMP/fifo-exhaustive" | tee "$RUNNER_TEMP/fifo-exhaustive.log"
           grep -Fx 'FIFO_EXHAUSTIVE_ALL_PASS histories=151263' "$RUNNER_TEMP/fifo-exhaustive.log"
+      - name: Actual RTL FIFO temporal induction
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters tests/formal/fifo-rtl-induction.mjs)" = 4fecc3be97a39acdd06e45eaf1b4e810f9271016
+          node tests/formal/fifo-rtl-induction.mjs
