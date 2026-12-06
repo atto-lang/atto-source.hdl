@@ -57,3 +57,9 @@ jobs:
           iverilog -g2012 -s fifo_independent_lanes_tb -o "$RUNNER_TEMP/fifo-independent" rtl/atto_fifo.sv tests/formal/fifo-independent-lanes-tb.sv
           vvp "$RUNNER_TEMP/fifo-independent" | tee "$RUNNER_TEMP/fifo-independent.log"
           grep -Fx 'FIFO_INDEPENDENT_LANES_PASS peer_records=64' "$RUNNER_TEMP/fifo-independent.log"
+      - name: Exhaustive five-cycle ready-valid histories
+        run: |
+          set -euo pipefail
+          iverilog -g2012 -s fifo_exhaustive_histories_tb -o "$RUNNER_TEMP/fifo-exhaustive" rtl/atto_fifo.sv tests/formal/fifo-exhaustive-histories-tb.sv
+          timeout 180 vvp "$RUNNER_TEMP/fifo-exhaustive" | tee "$RUNNER_TEMP/fifo-exhaustive.log"
+          grep -Fx 'FIFO_EXHAUSTIVE_ALL_PASS histories=151263' "$RUNNER_TEMP/fifo-exhaustive.log"
