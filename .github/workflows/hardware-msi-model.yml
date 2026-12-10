@@ -1,4 +1,4 @@
-name: MSI stable-state cache model (abstract only)
+name: MSI model, RTL and synthesized netlist qualification
 on:
   push:
     branches: [formal/msi-transient-coordinator-20261210, formal/msi-ack-fencing-20261210]
@@ -11,6 +11,7 @@ on:
       - rtl/atto_msi_pair.sv
       - rtl/atto_msi_two_address.sv
       - tests/hardware-msi-two-address-formal.mjs
+      - tests/hardware-msi-two-address-netlist.mjs
       - tests/hardware-msi-netlist.mjs
       - tests/hardware-msi-multi-address.mjs
       - .github/workflows/hardware-msi-model.yml
@@ -19,7 +20,7 @@ permissions:
 jobs:
   model:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -47,4 +48,5 @@ jobs:
           test "$(git hash-object --no-filters tests/hardware-msi-multi-address.mjs)" = 8591c0bca65d65a91d8823a3caa3bad359c3bb31
           node tests/hardware-msi-multi-address.mjs
           node tests/hardware-msi-two-address-formal.mjs
+          node tests/hardware-msi-two-address-netlist.mjs
           git diff --exit-code HEAD --
