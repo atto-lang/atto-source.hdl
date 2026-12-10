@@ -30,6 +30,16 @@ jobs:
       - name: Install solver
         run: |
           sudo apt-get update
-          sudo apt-get install -y yosys
+          sudo apt-get install -y yosys z3
           yosys -V
+          z3 --version
       - run: node tests/hardware-mailbox-formal.mjs
+      - name: Verify parameterized model solver transcript
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters tests/formal/mailbox-ring-refinement.smt2)" = f306f1b36538480699a7fc49dee8aedf63b17015
+          timeout 90s z3 -smt2 tests/formal/mailbox-ring-refinement.smt2 > "$RUNNER_TEMP/mailbox.log" 2> "$RUNNER_TEMP/mailbox.err"
+          test ! -s "$RUNNER_TEMP/mailbox.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat sat sat sat sat > "$RUNNER_TEMP/mailbox.expected"
+          diff -u "$RUNNER_TEMP/mailbox.expected" "$RUNNER_TEMP/mailbox.log"
+          cat "$RUNNER_TEMP/mailbox.log"
