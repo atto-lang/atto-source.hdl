@@ -1,0 +1,3 @@
+# Two-address serialized MSI prototype
+
+Two addresses and two participants, one tagged line each. A local conflicting tag is evicted before peer snoop; dirty eviction uses the old tag, peer dirty transfer uses the requested address. Both participants may hold modified lines for different addresses. Single global request and held response; destructive reset. This does not implement distributed fencing, multi-line caches, actor lowering, persistence or timing closure. Bounded SAT checks per-address architectural data, tag and coherence invariants, ready/valid and returned address, at three payload widths. Actual hosted execution required.

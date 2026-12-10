@@ -9,6 +9,8 @@ on:
       - tests/hardware-coherence-ack-fence.mjs
       - tests/hardware-msi-rtl-formal.mjs
       - rtl/atto_msi_pair.sv
+      - rtl/atto_msi_two_address.sv
+      - tests/hardware-msi-two-address-formal.mjs
       - tests/hardware-msi-netlist.mjs
       - tests/hardware-msi-multi-address.mjs
       - .github/workflows/hardware-msi-model.yml
@@ -44,4 +46,5 @@ jobs:
           node tests/hardware-msi-netlist.mjs
           test "$(git hash-object --no-filters tests/hardware-msi-multi-address.mjs)" = 8591c0bca65d65a91d8823a3caa3bad359c3bb31
           node tests/hardware-msi-multi-address.mjs
+          node tests/hardware-msi-two-address-formal.mjs
           git diff --exit-code HEAD --
