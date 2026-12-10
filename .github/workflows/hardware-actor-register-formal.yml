@@ -30,10 +30,11 @@ jobs:
       - name: Install solver
         run: |
           sudo apt-get update
-          sudo apt-get install -y yosys z3
+          sudo apt-get install -y yosys z3 iverilog
           yosys -V
       - run: node tests/hardware-actor-register-formal.mjs
       - run: node tests/hardware-actor-register-lowering.mjs
+      - run: node tests/hardware-actor-register-refinement.mjs
 
       - run: node tests/hardware-actor-arbiter-formal.mjs
       - name: Replay exact abstract arbiter SMT obligations
