@@ -30,8 +30,17 @@ jobs:
       - name: Install solver
         run: |
           sudo apt-get update
-          sudo apt-get install -y yosys
+          sudo apt-get install -y yosys z3
           yosys -V
       - run: node tests/hardware-actor-register-formal.mjs
 
       - run: node tests/hardware-actor-arbiter-formal.mjs
+      - name: Replay exact abstract arbiter SMT obligations
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters tests/formal/hardware-arbiter-refinement.smt2)" = 87cc7a05e70433a505b07fa789149914ca322df9
+          timeout 90s z3 -smt2 tests/formal/hardware-arbiter-refinement.smt2 > "$RUNNER_TEMP/arbiter.log" 2> "$RUNNER_TEMP/arbiter.err"
+          test ! -s "$RUNNER_TEMP/arbiter.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat sat sat sat sat > "$RUNNER_TEMP/arbiter.expected"
+          diff -u "$RUNNER_TEMP/arbiter.expected" "$RUNNER_TEMP/arbiter.log"
+          cat "$RUNNER_TEMP/arbiter.log"
