@@ -22,8 +22,8 @@ function harness(w,who){return `module formal_top(input clk,rst,other,w0,w1,a0,a
  reg pending;
  // Rank is worst-case remaining edges to the next grant: busy phase
  // completion plus at most one competing transaction. No wrap.
- wire [4:0] busy=phase==0?5'd0:5'd6-{2'b0,phase};
- wire [4:0] rank=busy+(prefer==1'b${who}?5'd0:5'd6);
+ wire [4:0] busy=phase==0 ? 5'd0 : 5'd6-{2'b0,phase};
+ wire [4:0] rank=busy+(prefer==1'b${who} ? 5'd0 : 5'd6);
  wire [4:0] total={1'b0,age}+rank;
  always @(posedge clk)begin
   if(rst)begin age<=0;response_age<=0;pending<=0;end
