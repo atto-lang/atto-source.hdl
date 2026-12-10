@@ -1,0 +1,58 @@
+name: MSI model, RTL and synthesized netlist qualification
+on:
+  push:
+    branches: [formal/msi-transient-coordinator-20261210, formal/msi-ack-fencing-20261210]
+  pull_request:
+    paths:
+      - tests/hardware-msi-model.mjs
+      - tests/hardware-msi-transient-model.mjs
+      - tests/hardware-coherence-ack-fence.mjs
+      - tests/hardware-msi-rtl-formal.mjs
+      - rtl/atto_msi_pair.sv
+      - rtl/atto_msi_two_address.sv
+      - tests/hardware-msi-two-address-formal.mjs
+      - tests/hardware-msi-two-address-netlist.mjs
+      - tests/hardware-msi-two-address-induction.mjs
+      - tests/hardware-msi-two-address-progress.mjs
+      - tests/hardware-msi-two-address-progress-induction.mjs
+      - tests/hardware-msi-netlist.mjs
+      - tests/hardware-msi-multi-address.mjs
+      - .github/workflows/hardware-msi-model.yml
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Replay exact model
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$(git hash-object --no-filters tests/hardware-msi-model.mjs)" = c03e6e81bffe470ca605be669be5d1ffdaa56b34
+          node tests/hardware-msi-model.mjs
+          test "$(git hash-object --no-filters tests/hardware-msi-transient-model.mjs)" = 36f3e7f917af9788d7762d3a8a600fd1b0b81843
+          node tests/hardware-msi-transient-model.mjs
+          test "$(git hash-object --no-filters tests/hardware-coherence-ack-fence.mjs)" = c966ccb1fdcb544be50cf24ccc6dd0313d5cf56e
+          node tests/hardware-coherence-ack-fence.mjs
+          sudo apt-get update -qq
+          sudo apt-get install -y yosys iverilog
+          node tests/hardware-msi-rtl-formal.mjs
+          node tests/hardware-msi-netlist.mjs
+          test "$(git hash-object --no-filters tests/hardware-msi-multi-address.mjs)" = 8591c0bca65d65a91d8823a3caa3bad359c3bb31
+          node tests/hardware-msi-multi-address.mjs
+          node tests/hardware-msi-two-address-formal.mjs
+          node tests/hardware-msi-two-address-netlist.mjs
+          node tests/hardware-msi-two-address-induction.mjs
+          node tests/hardware-msi-two-address-progress.mjs
+          node tests/hardware-msi-two-address-progress-induction.mjs
+          git diff --exit-code HEAD --
