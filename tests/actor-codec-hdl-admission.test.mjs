@@ -10,3 +10,14 @@ test('actor codec selection design does not imply executable HDL transport',()=>
  assert.throws(()=>compileSource('define actor Worker as end'),HardwareSourceError);
  assert.match(compileSource('fnc pass(u8 a):u8{return a;}').systemVerilog,/module ores_pass/);
 });
+
+test('bounded ATAD host parity does not imply HDL actor ADT lowering',()=>{
+ const inputs=[
+  'define actor Inbox receives Option<Result<int,string>> sends never as receive(ActorMail<Option<Result<int,string>>> mail):void { return; } end',
+  'define actor Inbox receives int sends never as receive(ActorMail<int> mail):void { return; } end',
+  'define enum WorkerEvent as Ready end define actor Inbox receives WorkerEvent sends never as receive(ActorMail<WorkerEvent> mail):void { return; } end'
+ ];
+ for(const source of inputs) for(const compile of [parseHardwareSource,compileSource])
+  assert.throws(()=>compile(source),e=>e instanceof HardwareSourceError&&typeof e.code==='string'&&e.code.length>0,source);
+ assert.match(compileSource('fnc pass(u8 a):u8{return a;}').systemVerilog,/module ores_pass/);
+});
