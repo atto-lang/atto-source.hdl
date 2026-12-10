@@ -10,6 +10,7 @@ on:
       - tests/hardware-msi-rtl-formal.mjs
       - rtl/atto_msi_pair.sv
       - tests/hardware-msi-netlist.mjs
+      - tests/hardware-msi-multi-address.mjs
       - .github/workflows/hardware-msi-model.yml
 permissions:
   contents: read
@@ -41,4 +42,6 @@ jobs:
           sudo apt-get install -y yosys iverilog
           node tests/hardware-msi-rtl-formal.mjs
           node tests/hardware-msi-netlist.mjs
+          test "$(git hash-object --no-filters tests/hardware-msi-multi-address.mjs)" = 8591c0bca65d65a91d8823a3caa3bad359c3bb31
+          node tests/hardware-msi-multi-address.mjs
           git diff --exit-code HEAD --
