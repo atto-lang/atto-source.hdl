@@ -14,6 +14,7 @@ on:
       - tests/hardware-msi-two-address-netlist.mjs
       - tests/hardware-msi-two-address-induction.mjs
       - tests/hardware-msi-two-address-progress.mjs
+      - tests/hardware-msi-two-address-progress-induction.mjs
       - tests/hardware-msi-netlist.mjs
       - tests/hardware-msi-multi-address.mjs
       - .github/workflows/hardware-msi-model.yml
@@ -53,4 +54,5 @@ jobs:
           node tests/hardware-msi-two-address-netlist.mjs
           node tests/hardware-msi-two-address-induction.mjs
           node tests/hardware-msi-two-address-progress.mjs
+          node tests/hardware-msi-two-address-progress-induction.mjs
           git diff --exit-code HEAD --
