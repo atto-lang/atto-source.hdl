@@ -1,11 +1,12 @@
 name: MSI stable-state cache model (abstract only)
 on:
   push:
-    branches: [formal/msi-transient-coordinator-20261210]
+    branches: [formal/msi-transient-coordinator-20261210, formal/msi-ack-fencing-20261210]
   pull_request:
     paths:
       - tests/hardware-msi-model.mjs
       - tests/hardware-msi-transient-model.mjs
+      - tests/hardware-coherence-ack-fence.mjs
       - .github/workflows/hardware-msi-model.yml
 permissions:
   contents: read
@@ -31,4 +32,6 @@ jobs:
           node tests/hardware-msi-model.mjs
           test "$(git hash-object --no-filters tests/hardware-msi-transient-model.mjs)" = 36f3e7f917af9788d7762d3a8a600fd1b0b81843
           node tests/hardware-msi-transient-model.mjs
+          test "$(git hash-object --no-filters tests/hardware-coherence-ack-fence.mjs)" = c966ccb1fdcb544be50cf24ccc6dd0313d5cf56e
+          node tests/hardware-coherence-ack-fence.mjs
           git diff --exit-code HEAD --
