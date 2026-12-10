@@ -1,0 +1,29 @@
+name: MSI stable-state cache model (abstract only)
+on:
+  pull_request:
+    paths:
+      - tests/hardware-msi-model.mjs
+      - .github/workflows/hardware-msi-model.yml
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Replay exact model
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$(git hash-object --no-filters tests/hardware-msi-model.mjs)" = c03e6e81bffe470ca605be669be5d1ffdaa56b34
+          node tests/hardware-msi-model.mjs
+          git diff --exit-code HEAD --
