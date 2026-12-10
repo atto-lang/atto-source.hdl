@@ -92,7 +92,7 @@ if(process.argv[2]!=='--model-only'){
     const depth=2*c+6;
     // Reset is asserted at the first symbolic step; subsequent inputs are free.
     // The first step precedes the reset clock edge, so assertions start at step 2.
-    const script='read_verilog -sv dut.sv formal.sv; hierarchy -check -top formal_top; proc; flatten; memory_map; opt; check -assert; sat -seq '+depth+' -set-at 1 rst 1 -prove-skip 1 -prove ok 1 '+(mutant?'-falsify':'-verify');
+    const script='read_verilog -sv dut.sv formal.sv; hierarchy -check -top formal_top; proc; flatten; memory_map; opt; dffunmap; check -assert; sat -seq '+depth+' -set-at 1 rst 1 -prove-skip 1 -prove ok 1 '+(mutant?'-falsify':'-verify');
     const res=spawnSync('yosys',['-Q','-T','-p',script],{cwd:dir,encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
     const log=(res.stdout??'')+(res.stderr??'');
     const marker=mutant?'model found: FAIL':'no model found: SUCCESS';
