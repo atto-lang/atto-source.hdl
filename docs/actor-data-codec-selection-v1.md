@@ -11,3 +11,5 @@ Before any executable codec implementation or support claim: reconcile overlappi
 ## Current target decision
 
 The current scalar HDL backend has no actor DATA transport or codec linker. All dynamic codec selection and hosted serialization imports remain unsupported. This change records a design boundary only; it does not authorize new codec implementations or weaken sealed CONTROL isolation. The accompanying negative compiler test covers profile rejection, not codec security or runtime conformance.
+
+The bounded ATAD `Option<Result<int,string>>` host codec used by other targets is not an HDL capability. The negative source regression checks typed scalar and nominal/nested ADT actor headers through both HDL parser and compiler entrypoints, with a scalar hardware positive control. No transport, synthesis, or RTL execution claim.
