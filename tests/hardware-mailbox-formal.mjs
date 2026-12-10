@@ -84,15 +84,23 @@ if(process.argv.length>3||(process.argv[2]&&process.argv[2]!=='--model-only'))th
 if(process.argv[2]!=='--model-only'){
   const dir=mkdtempSync(join(tmpdir(),'atto-mailbox-formal-'));
   const rtl=readFileSync(fileURLToPath(new URL('../rtl/atto_fifo.sv',import.meta.url)),'utf8');
-  function sat(c,w,mutant=false){
-    const source=mutant?rtl.replace('storage[head] :','storage[tail] :'):rtl;
+  function sat(c,w,mutant=null){
+    const mutations={
+      'wrong-head': ['storage[head] :','storage[tail] :'],
+      'head-no-wrap': ['head <= head == LAST ? 0 : head + 1\'b1;','head <= head + 1\'b1;']
+    };
+    if(mutant&&!Object.hasOwn(mutations,mutant))throw Error('unknown mutation');
+    const source=mutant?rtl.replace(...mutations[mutant]):rtl;
     if(mutant&&source===rtl)throw Error('mutation target absent');
     writeFileSync(join(dir,'dut.sv'),source);
     writeFileSync(join(dir,'formal.sv'),harness(c,w));
     const depth=2*c+6;
     // Reset is asserted at the first symbolic step; subsequent inputs are free.
     // The first step precedes the reset clock edge, so assertions start at step 2.
-    const script='read_verilog -sv dut.sv formal.sv; hierarchy -check -top formal_top; proc; flatten; memory_map; opt; dffunmap; check -assert; sat -seq '+depth+' -set-at 1 rst 1 -prove-skip 1 -prove ok 1 '+(mutant?'-falsify':'-verify');
+    // Check original RTL before mapping. Non-power-of-two memory mappings
+    // leave unused address branches undriven; model each as a free formal
+    // value, not zero. The interface proof must hold for every such value.
+    const script='read_verilog -sv dut.sv formal.sv; hierarchy -check -top formal_top; proc; flatten; check -assert; memory_map; setundef -undriven -anyseq; opt -keepdc; dffunmap; check -assert; sat -seq '+depth+' -set-at 1 rst 1 -prove-skip 1 -prove ok 1 '+(mutant?'-falsify':'-verify');
     const res=spawnSync('yosys',['-Q','-T','-p',script],{cwd:dir,encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
     const log=(res.stdout??'')+(res.stderr??'');
     const marker=mutant?'model found: FAIL':'no model found: SUCCESS';
@@ -101,6 +109,7 @@ if(process.argv[2]!=='--model-only'){
   }
   try{
     for(const c of [1,2,3,4])for(const w of [1,8])sat(c,w);
-    sat(3,8,true);
+    sat(3,8,'wrong-head');
+    sat(3,8,'head-no-wrap');
   }finally{rmSync(dir,{recursive:true,force:true});}
 }
