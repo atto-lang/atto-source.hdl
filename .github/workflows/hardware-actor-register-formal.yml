@@ -33,3 +33,5 @@ jobs:
           sudo apt-get install -y yosys
           yosys -V
       - run: node tests/hardware-actor-register-formal.mjs
+
+      - run: node tests/hardware-actor-arbiter-formal.mjs
