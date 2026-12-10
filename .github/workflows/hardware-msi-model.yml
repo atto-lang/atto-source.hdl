@@ -7,6 +7,8 @@ on:
       - tests/hardware-msi-model.mjs
       - tests/hardware-msi-transient-model.mjs
       - tests/hardware-coherence-ack-fence.mjs
+      - tests/hardware-msi-rtl-formal.mjs
+      - rtl/atto_msi_pair.sv
       - .github/workflows/hardware-msi-model.yml
 permissions:
   contents: read
@@ -34,4 +36,7 @@ jobs:
           node tests/hardware-msi-transient-model.mjs
           test "$(git hash-object --no-filters tests/hardware-coherence-ack-fence.mjs)" = c966ccb1fdcb544be50cf24ccc6dd0313d5cf56e
           node tests/hardware-coherence-ack-fence.mjs
+          sudo apt-get update -qq
+          sudo apt-get install -y yosys
+          node tests/hardware-msi-rtl-formal.mjs
           git diff --exit-code HEAD --
