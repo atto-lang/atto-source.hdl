@@ -31,18 +31,19 @@ async function readBoundedSource(path, exact=false) {
   }
 }
 import {compileSource,compileStrictSource} from '../src/compiler.mjs';
+import {compileActorRegister} from '../src/actor-register-lowering.mjs';
 import {compileBooleanReduction} from '../src/boolean_reduction.mjs';
 import {emitIndexDeclarations} from '../src/index_declarations_v1.mjs';
 const args=process.argv.slice(2),strict=args[0]==='--verify=strict',bool=args[0]==='--verify=bool';
-const index=args[0]==='--index-facts-v1';
-if(strict||bool||index)args.shift();
-if(args.length!==2||args[0].startsWith('--')||(!index&&args[1].startsWith('--'))){console.error('Usage: node bin/oreslang-hdl.mjs [--verify=strict|--verify=bool] INPUT.atto OUTPUT.sv (legacy .ores accepted) or --index-facts-v1 INPUT.atto LOGICAL_UNIT');process.exitCode=2;}
+const index=args[0]==='--index-facts-v1',actor=args[0]==='--verify=actor-register';
+if(strict||bool||index||actor)args.shift();
+if(args.length!==2||args[0].startsWith('--')||(!index&&args[1].startsWith('--'))){console.error('Usage: node bin/oreslang-hdl.mjs [--verify=strict|--verify=bool|--verify=actor-register] INPUT.atto OUTPUT.sv (legacy .ores accepted) or --index-facts-v1 INPUT.atto LOGICAL_UNIT');process.exitCode=2;}
 else try{
   const [src,out]=args;
   if(index){
     process.stdout.write(emitIndexDeclarations(await readBoundedSource(src,true),out));
   }else{
-  const {systemVerilog}=(bool?compileBooleanReduction:strict?compileStrictSource:compileSource)(await readBoundedSource(src));
+  const {systemVerilog}=(actor?compileActorRegister:bool?compileBooleanReduction:strict?compileStrictSource:compileSource)(await readBoundedSource(src));
   await writeFile(out,systemVerilog,{flag:'wx'});
   console.log('Experimental RTL generated at '+out);
   }

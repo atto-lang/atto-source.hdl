@@ -1,0 +1,4 @@
+declare actor Counter;
+define state on actor Counter as { let int total: 0; }
+pub mtd (Counter self) get(): int { return self.handle_state(critical-read |s| -> s.total); }
+pub mtd (Counter self) set(int value): void { self.handle_state(critical-write |s| -> { s.total = value; }); return; }
