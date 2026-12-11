@@ -64,7 +64,7 @@ try{
   // Evaluation order: a left divide-zero beats right overflow, and vice versa.
   for(const [expression,status,value] of [['(1/0)+(9223372036854775807+1)',2,'prior'],['(9223372036854775807+1)+(1/0)',0,"64'sd73"]]){
     const rtl=emit('ordered','pub fnc main():int{try{return '+expression+';'+handler);
-    const bench=join(dir,'ordered.sv');
+    const bench=join(dir,'ordered-bench.sv');
     writeFileSync(bench,`module ordered_tb;wire signed [63:0] result;wire [1:0] status;wire signed [63:0] prior=64'sd17;
       atto_nested_recovery_ref dut(64'sd0,64'sd0,64'sd0,64'sd0,prior,result,status);
       initial begin #1;if(status!==2'd${status}||result!==${value})$fatal(1,"order");$display("ORDER_PASS");$finish;end endmodule`);
