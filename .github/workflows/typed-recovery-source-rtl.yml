@@ -1,0 +1,37 @@
+name: HDL source compiled nested recovery
+on:
+  pull_request:
+    paths: ['src/**','tests/typed-recovery-source-rtl.mjs','tests/formal/nested-recovery-*','.github/workflows/typed-recovery-source-rtl.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rtl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Execute generated RTL and existing compiler tests
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git hash-object src/compiler.mjs)" = 1b3eeee1b42b3b4844f9554c1a272be34d7dca2f
+          test "$(git hash-object src/typed_recovery.mjs)" = 75eae0e9ca8a3f356cdaa1a2a5f181b903434501
+          test "$(git hash-object tests/typed-recovery-source-rtl.mjs)" = 96859abe878f9f1286ef32f0f24503af8f14e37e
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iverilog
+          git init -q "$RUNNER_TEMP/corpus"
+          git -C "$RUNNER_TEMP/corpus" -c credential.helper= fetch --depth=1 https://github.com/atto-lang/atto-platform-conformance.git 9b092f4281961405e9e1a872f73b35101ca471c8
+          git -C "$RUNNER_TEMP/corpus" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/corpus" rev-parse HEAD^{tree})" = 8aa11452d3605f98fa9153cb20237f71034b8357
+          node tests/typed-recovery-source-rtl.mjs "$RUNNER_TEMP/corpus/fixtures/nested-typed-recovery/v3" | tee "$RUNNER_TEMP/rtl.log"
+          grep -Fx 'HDL_SOURCE_RECOVERY_PASS dynamic=85683 closed=30 invalid=11 order=2' "$RUNNER_TEMP/rtl.log"
+          node --test tests/checked-namespace-provider.test.mjs
+          git diff --exit-code HEAD --
+          git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'
