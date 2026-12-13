@@ -1,7 +1,7 @@
 name: Scalar wire HDL reference (HOST_ONLY)
 on:
   pull_request:
-    paths: ['verification/scalar_wire_v1.sv','verification/scalar_wire_v1_tb.sv','verification/scalar_wire_v1_formal.sv','.github/workflows/scalar-wire-v1-hdl-reference.yml']
+    paths: ['verification/scalar_wire_v1.sv','verification/scalar_wire_v1_tb.sv','verification/scalar_wire_v1_formal.sv','verification/verify_scalar_wire_mutations.py','.github/workflows/scalar-wire-v1-hdl-reference.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,4 +28,6 @@ jobs:
           test "$(sha256sum "$RUNNER_TEMP/records" | cut -d ' ' -f1)" = c2b2bed4a2e63ec3104d692b0d70c2748f1e214b93ee9185f2410ec192d3e620
           test "$(sha256sum "$RUNNER_TEMP/outcomes" | cut -d ' ' -f1)" = 4355f5af26932c61650c3a4cfb5efa0a1b6d2980f99463c566b4bfa95b46259f
           yosys -Q -p 'read_verilog -formal -sv verification/scalar_wire_v1.sv verification/scalar_wire_v1_formal.sv; prep -top scalar_wire_v1_formal -flatten; sat -verify -prove-asserts -show-inputs'
+          test "$(git hash-object verification/verify_scalar_wire_mutations.py)" = c0df1463d07ede69384e239165d468a2367b34e3
+          python3 verification/verify_scalar_wire_mutations.py
           git diff --exit-code HEAD --
