@@ -1,0 +1,45 @@
+name: Hardware mailbox bounded SAT
+on:
+  push:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+jobs:
+  mailbox-formal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact source revision
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git diff --quiet --exit-code
+          test -z "$(git ls-files --others --exclude-standard)"
+          echo "EXACT_SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install solver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y yosys z3
+          yosys -V
+          z3 --version
+      - run: node tests/hardware-mailbox-formal.mjs
+      - name: Verify parameterized model solver transcript
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters tests/formal/mailbox-ring-refinement.smt2)" = f306f1b36538480699a7fc49dee8aedf63b17015
+          timeout 90s z3 -smt2 tests/formal/mailbox-ring-refinement.smt2 > "$RUNNER_TEMP/mailbox.log" 2> "$RUNNER_TEMP/mailbox.err"
+          test ! -s "$RUNNER_TEMP/mailbox.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat sat sat sat sat > "$RUNNER_TEMP/mailbox.expected"
+          diff -u "$RUNNER_TEMP/mailbox.expected" "$RUNNER_TEMP/mailbox.log"
+          cat "$RUNNER_TEMP/mailbox.log"

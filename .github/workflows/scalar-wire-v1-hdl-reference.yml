@@ -1,0 +1,33 @@
+name: Scalar wire HDL reference (HOST_ONLY)
+on:
+  pull_request:
+    paths: ['verification/scalar_wire_v1.sv','verification/scalar_wire_v1_tb.sv','verification/scalar_wire_v1_formal.sv','verification/verify_scalar_wire_mutations.py','.github/workflows/scalar-wire-v1-hdl-reference.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Simulate reference and prove combinational properties
+        run: |
+          set -euo pipefail
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          test "$(git hash-object verification/scalar_wire_v1.sv)" = 1baffbedb78cbb95f1308580a440aea47f6b389b
+          test "$(git hash-object verification/scalar_wire_v1_tb.sv)" = c6f7277338edf9794c78c5abe4510d0f356762d0
+          test "$(git hash-object verification/scalar_wire_v1_formal.sv)" = 14897226076922233b8ebf8c7c8d00e3bb4cb561
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iverilog yosys
+          iverilog -g2012 -s scalar_wire_v1_tb -o "$RUNNER_TEMP/wire" verification/scalar_wire_v1.sv verification/scalar_wire_v1_tb.sv
+          vvp "$RUNNER_TEMP/wire" +records="$RUNNER_TEMP/records" +outcomes="$RUNNER_TEMP/outcomes"
+          test "$(sha256sum "$RUNNER_TEMP/records" | cut -d ' ' -f1)" = c2b2bed4a2e63ec3104d692b0d70c2748f1e214b93ee9185f2410ec192d3e620
+          test "$(sha256sum "$RUNNER_TEMP/outcomes" | cut -d ' ' -f1)" = 4355f5af26932c61650c3a4cfb5efa0a1b6d2980f99463c566b4bfa95b46259f
+          yosys -Q -p 'read_verilog -formal -sv verification/scalar_wire_v1.sv verification/scalar_wire_v1_formal.sv; prep -top scalar_wire_v1_formal -flatten; sat -verify -prove-asserts -show-inputs'
+          test "$(git hash-object verification/verify_scalar_wire_mutations.py)" = c0df1463d07ede69384e239165d468a2367b34e3
+          python3 verification/verify_scalar_wire_mutations.py
+          git diff --exit-code HEAD --

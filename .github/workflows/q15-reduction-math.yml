@@ -1,0 +1,32 @@
+name: Q15 reduction (mathematical reference only)
+on:
+  pull_request:
+    paths:
+      - formal/q15-reduction.smt2
+      - .github/workflows/q15-reduction-math.yml
+permissions:
+  contents: read
+jobs:
+  solver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact model and ordered solver checks
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse 'HEAD^{tree}'
+          test "$(git hash-object formal/q15-reduction.smt2)" = 695802814f2abb3f40d2581ecb4adc763cf60b2a
+          sudo apt-get update -qq
+          sudo apt-get install -y z3
+          z3 --version
+          timeout 60s z3 -smt2 formal/q15-reduction.smt2 | tee "$RUNNER_TEMP/actual"
+          printf 'sat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\nsat\nsat\nunsat\nunsat\nsat\n' > "$RUNNER_TEMP/expected"
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
+          echo Q15_REDUCTION_MATH_ONLY_PASS

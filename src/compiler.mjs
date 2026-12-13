@@ -673,3 +673,5 @@ export function evaluateReference(program,inputs){
   }
   return go(program.expression);
 }
+
+export {compileTypedRecoverySource} from './typed_recovery.mjs';
