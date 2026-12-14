@@ -1,0 +1,1 @@
+pub fnc philox_mix(u32 h, u32 c, u32 k): u32 { return (h ^^ c) ^^ k; }

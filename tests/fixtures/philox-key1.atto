@@ -1,0 +1,1 @@
+pub fnc philox_key1(u32 k): u32 { return k + 3144134277; }
