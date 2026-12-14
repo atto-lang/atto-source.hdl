@@ -1,0 +1,53 @@
+name: HDL execution credit (RTL prototype)
+on:
+  pull_request:
+    paths:
+      - 'rtl/atto_execution_credit_broker.sv'
+      - 'verification/execution_credit_broker_tb.sv'
+      - '.github/workflows/execution-credit-rtl.yml'
+permissions:
+  contents: read
+jobs:
+  rtl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Simulate actual RTL and check bounded safety
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD^{tree}
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iverilog yosys
+          iverilog -V
+          yosys -V
+          rtl=rtl/atto_execution_credit_broker.sv
+          tb=verification/execution_credit_broker_tb.sv
+          iverilog -g2012 -s execution_credit_broker_tb -o /tmp/credit "$rtl" "$tb"
+          timeout 90 vvp /tmp/credit | tee /tmp/credit.out
+          grep -Fx 'HDL_CREDIT_PASS cap=1 admission=40 traces=59049 transitions=295245' /tmp/credit.out
+          grep -Fx 'HDL_CREDIT_PASS cap=2 admission=88 traces=59049 transitions=295245' /tmp/credit.out
+          grep -Fx 'HDL_CREDIT_PASS cap=3 admission=120 traces=0 transitions=0' /tmp/credit.out
+          grep -Fx 'HDL_CREDIT_PASS cap=4 admission=128 traces=0 transitions=0' /tmp/credit.out
+          for cap in 1 2 3 4; do
+            timeout 90 yosys -Q -p "read_verilog -formal -sv $rtl; chparam -set CAPACITY $cap -set EPOCH_BITS 2 -set MAX_EPOCH 2 atto_execution_credit_broker; prep -top atto_execution_credit_broker; memory_map; opt; sat -seq 8 -set-at 1 rst 1 -prove-asserts -verify" > /tmp/proof-$cap.log
+            grep -F 'SUCCESS' /tmp/proof-$cap.log
+          done
+          sed 's/authentic \&\& physically_quiescent \&\& used!=0/authentic \&\& used!=0/' "$rtl" >/tmp/mut-retire.sv
+          sed 's/used<CAPACITY \&\& !reserve_control/used<CAPACITY/' "$rtl" >/tmp/mut-control.sv
+          for m in retire control; do
+            ! cmp -s "$rtl" "/tmp/mut-$m.sv"
+            iverilog -g2012 -s execution_credit_broker_tb -o /tmp/mut "/tmp/mut-$m.sv" "$tb"
+            set +e
+            timeout 90 vvp /tmp/mut >/tmp/mut-$m.log 2>&1
+            rc=$?
+            set -e
+            test "$rc" -eq 1
+            grep -E 'credit transition|four lane admission census' /tmp/mut-$m.log
+          done
