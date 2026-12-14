@@ -1,0 +1,47 @@
+name: Actual FIFO long wrap scoreboard
+on:
+  pull_request:
+    paths:
+      - 'rtl/atto_fifo.sv'
+      - 'tests/formal/fifo-long-wrap-tb.sv'
+      - '.github/workflows/fifo-long-wrap.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rtl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y iverilog
+      - name: Scoreboard real RTL and reject non-wrapping head mutant
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          iverilog -g2012 -s fifo_long_wrap_tb -o "$RUNNER_TEMP/fifo" rtl/atto_fifo.sv tests/formal/fifo-long-wrap-tb.sv
+          timeout 90 vvp "$RUNNER_TEMP/fifo" | tee "$RUNNER_TEMP/baseline"
+          grep -Fx 'FIFO_LONG_WRAP_ALL_PASS profiles=5 random_cycles=100000' "$RUNNER_TEMP/baseline"
+          test "$(grep -c '^FIFO_LONG_WRAP_PASS ' "$RUNNER_TEMP/baseline")" = 5
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src=Path("rtl/atto_fifo.sv").read_text()
+          old="head <= head == LAST ? 0 : head + 1'b1;"
+          assert src.count(old)==1
+          Path(os.environ["RUNNER_TEMP"],"mutant.sv").write_text(src.replace(old,"head <= head + 1'b1;"))
+          PY
+          iverilog -g2012 -s fifo_long_wrap_tb -o "$RUNNER_TEMP/mutant" "$RUNNER_TEMP/mutant.sv" tests/formal/fifo-long-wrap-tb.sv
+          set +e
+          timeout 90 vvp "$RUNNER_TEMP/mutant" > "$RUNNER_TEMP/mutation" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/mutation"
+          test "$status" = 1
+          grep -F FIFO_LONG_WRAP_MISMATCH "$RUNNER_TEMP/mutation"
+          echo FIFO_LONG_WRAP_MUTANT_REJECTED
