@@ -1,0 +1,24 @@
+name: Theatre authentication envelope SAT
+on:
+  pull_request:
+    paths: ['verification/theatre-prepare-rtl/**','.github/workflows/theatre-auth-envelope-sat.yml']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact source and bounded RTL SAT proof
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          sudo apt-get update
+          sudo apt-get install -y yosys
+          bash verification/theatre-prepare-rtl/prove_auth.sh
