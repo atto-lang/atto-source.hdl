@@ -1,0 +1,29 @@
+name: Theatre auth envelope RTL
+on:
+  pull_request:
+    paths: ['verification/theatre-prepare-rtl/**','.github/workflows/theatre-prepare-auth-envelope.yml']
+permissions:
+  contents: read
+jobs:
+  witness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact source and RTL/netlist
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          sudo apt-get update
+          sudo apt-get install -y iverilog yosys
+          cd verification/theatre-prepare-rtl
+          iverilog -g2012 -s tb -o "$RUNNER_TEMP/auth" prepare_gate.sv auth_envelope.sv auth_tb.sv
+          vvp "$RUNNER_TEMP/auth"
+          yosys -Q -p "read_verilog -sv prepare_gate.sv auth_envelope.sv; hierarchy -top theatre_auth_envelope; proc; opt; check -assert; write_verilog -noattr $RUNNER_TEMP/auth-netlist.v"
+          iverilog -g2012 -s tb -o "$RUNNER_TEMP/auth-netlist" "$RUNNER_TEMP/auth-netlist.v" auth_tb.sv
+          vvp "$RUNNER_TEMP/auth-netlist"
