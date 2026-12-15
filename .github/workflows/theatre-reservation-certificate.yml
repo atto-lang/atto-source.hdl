@@ -1,0 +1,20 @@
+name: Theatre reservation certificate HDL (HOST CRYPTO)
+on:
+  pull_request:
+    paths: ['verification/theatre-reservation-certificate/**','.github/workflows/theatre-reservation-certificate.yml']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y iverilog yosys
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          bash verification/theatre-reservation-certificate/prove.sh
