@@ -114,6 +114,9 @@ function prepareHardwareSource(source) {
           fail('HDL_ACTOR_SIGNATURE_UNSUPPORTED',{offset:start},
             'hosted actor signature requires nominal binding; no RTL fallback');
       }
+      // Removed pseudo-operation; trivia is skipped, literals/punctuation reset the pair.
+      if(word==='fail'&&previous==='id'&&headerWords.at(-1)==='rt')
+        fail('E_REMOVED_RT_FAIL',{offset:start},'use typed throw! or raise!; no RTL fallback');
       headerWords.push(word);
       if(headerWords.length>16)headerWords.shift();
       // Both strict and ordinary compilation share this trivia-aware admission.
