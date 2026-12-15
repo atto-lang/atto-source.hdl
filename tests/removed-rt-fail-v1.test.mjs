@@ -51,7 +51,8 @@ for(const [id,sha] of cases) {
         assert.throws(()=>entry(source),e=>e.code==='E_REMOVED_RT_FAIL',entry.name);
     }else{
       for(const entry of [compileSource,compileStrictSource]){
-        const output=entry(source);
+        // Strict mode intentionally requires a verified declaration.
+        const output=entry(entry===compileStrictSource?'define dimension Length;\n'+source:source);
         assert.equal(output.program.expression.decimal,'42');
         assert.ok(output.systemVerilog.includes("64'sh000000000000002a"));
       }
