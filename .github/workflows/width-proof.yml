@@ -56,3 +56,10 @@ jobs:
           done > "$RUNNER_TEMP/narrow.expected"
           diff -u "$RUNNER_TEMP/narrow.expected" "$RUNNER_TEMP/narrow.log"
           cat "$RUNNER_TEMP/narrow.log"
+
+      - name: Bounded mailbox RTL and synthesized netlist trace qualification
+        run: |
+          set -euo pipefail
+          iverilog -V
+          yosys -V
+          node tests/hardware-mailbox-qualification.mjs
