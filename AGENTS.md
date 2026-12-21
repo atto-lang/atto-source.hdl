@@ -21,3 +21,22 @@
 Preserve the experimental source-to-SystemVerilog scope, explicit unsupported-feature diagnostics and backend-local source. Use canonical `.atto` for new guest fixtures; retain legacy `.ores` only for tested migration compatibility. Follow the [HDL static allocation checklist](docs/AOT_ZERO_GC_DYNAMISM.md). Runtime eval, class/method injection, unbounded reflection, unknown proxy targets, interpreter fallback and dynamic code emission are inadmissible in synthesis-directed AOT. Finite dispatch, compile-time macros and ownership-safe state machines require actual supported hardware lowering.
 
 Treat removal of legacy operators and migration of tooling to Rust as targets, not already completed changes; preserve existing verification tooling until replacements are tested. Do not claim full-language AOT or zero-GC from bounded hardware synthesis, or hosted actor/tenant execution from HDL. Require exact-source simulation/synthesis evidence for hardware support; zero-step jobs are **NOT_EXECUTED**.
+
+## AI authorship and model provenance
+
+Follow the [canonical AttoLang policy](https://github.com/atto-lang/.github/blob/main/AGENTS.md#ai-authorship-and-model-provenance) on every AI-created or AI-assisted change.
+
+- End each AI-assisted commit message with a blank line and these Git trailers, one per line. Replace placeholders with runtime-reported values. Use `unknown` for unavailable fields. Never infer a model from an account, tool, writing style or requested alias.
+
+```text
+AI-Assisted: true
+AI-Provider: <provider>
+AI-Model: <exact-model-id>
+AI-Agent: <agent-or-harness>
+AI-Role: <contribution>
+AI-Attribution: self-reported
+```
+
+- In every PR you open or update, maintain an **AI provenance** section listing each contributor's provider, model, agent, role and evidence level. Distinguish who opened the PR from who wrote, tested, reviewed or integrated the change. Identify your model in AI reviews separately.
+- Apply the corresponding lowercase PR labels `ai-provider:<provider>`, `model:<model>`, `agent:<agent>`, `ai-role:<role>` and `provenance:self-reported`. Use `authorship:multi-model` for multiple contributing models. Never use review or approval labels for authorship. Preserve other contributors' labels and all governance holds. If labels are unavailable or unauthorized, record the missing labels in the PR and report the gap.
+- Preserve attribution through amendments, rebases, cherry-picks, conflict resolution and squash merges. Retain each contributor's role and add your own. Never claim verified identity without independent evidence. Keep human Git identities intact and omit secrets, private prompts and sensitive identifiers. Attribution never substitutes for tests or approvals.
