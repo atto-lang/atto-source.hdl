@@ -2,6 +2,15 @@
 
 # atto-source.hdl
 
+## Guest execution requirements
+
+[Atto execution policy](https://github.com/atto-lang/atto-spec/pull/951) requires **full guest AOT** even during development and debugging. OresVM dispatches compiled entries. No Atto interpreter, first-use compilation or fallback is permitted. Reject unsupported paths before emitting executable code.
+
+JIT may only optimize existing compiled paths or instrument authorized side effects such as logs and traces. Sealed images forbid both forms of JIT. Test the same artifact with JIT disabled first. Compare results, errors, application effects and cleanup after enabling and removing optional probes. Qualify guest and process zero-GC separately.
+
+For synthesis, require static elaboration and bounded RTL. Reject unsupported constructs before RTL output. Simulation cannot stand in for hardware execution. Hosted actor services are outside this subset.
+
+
 Experimental hardware-description compilation backend for AttoLang.
 
 ## Naming and specification migration
