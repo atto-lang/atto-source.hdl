@@ -63,3 +63,46 @@ jobs:
           cargo run --locked --quiet --manifest-path crates/atto-hdl/Cargo.toml -- \
             --emit=mlir tests/fixtures/add8.atto "$RUNNER_TEMP/add8.mlir"
           cat "$RUNNER_TEMP/add8.mlir"
+  circt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Pinned CIRCT. Update the version and digest together.
+      CIRCT_RELEASE: firtool-1.166.1
+      CIRCT_SHA256: 77f9c4e77a8d2b1d4b1437bece7960684272487ca23186660f5fbc313348a7d0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Establish exact reviewed checkout identity
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+      - name: Install Yosys
+        run: sudo apt-get update && sudo apt-get install -y yosys
+      - name: Install pinned CIRCT
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/circt.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/llvm/circt/releases/download/$CIRCT_RELEASE/circt-full-shared-linux-x64.tar.gz"
+          echo "$CIRCT_SHA256  $archive" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/circt"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/circt" --strip-components=1
+          "$RUNNER_TEMP/circt/bin/circt-opt" --version
+          yosys -V
+          echo "$RUNNER_TEMP/circt/bin" >> "$GITHUB_PATH"
+      - name: CIRCT accepts the corpus and exports equivalent Verilog
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path crates/atto-hdl/Cargo.toml --test circt -- \
+            --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/circt.log"
+          grep -F 'CIRCT_CORPUS_PASS:' "$RUNNER_TEMP/circt.log"
+          grep -F 'CIRCT_EQUIVALENCE_PASS:' "$RUNNER_TEMP/circt.log"
