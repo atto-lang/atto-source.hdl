@@ -3,5 +3,5 @@
   "private": true,
   "type": "module",
   "engines": {"node": ">=22"},
-  "scripts": {"test": "node --test"}
+  "scripts": {"test": "node --test", "parity:record": "node crates/atto-hdl/parity/record-js-corpus.mjs"}
 }

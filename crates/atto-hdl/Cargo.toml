@@ -1,0 +1,20 @@
+[package]
+name = "atto-hdl"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Experimental AttoLang hardware compiler: scalar combinational subset to SystemVerilog and CIRCT hw/comb MLIR"
+publish = false
+
+[lib]
+name = "atto_hdl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atto-hdl"
+path = "src/bin/atto-hdl.rs"
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"
