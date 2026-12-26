@@ -47,9 +47,16 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   comparing against the IR's reference semantics on boundary and
   pseudo-random vectors.
 
-**Not yet verified:** that a pinned CIRCT (`circt-opt --export-verilog`)
-accepts the emitted MLIR, and Yosys equivalence between CIRCT-exported
-Verilog and this compiler's SystemVerilog. Neither tool runs in CI yet.
+* `tests/circt.rs` runs in the `circt` CI job, against the CIRCT release pinned
+  in `.github/workflows/atto-hdl-rust.yml`. `circt-opt` must accept and export
+  every admitted case in the checked-in corpus. For a matrix of operators,
+  widths and boundary constants, Yosys SAT must prove the exported Verilog
+  equal to this compiler's SystemVerilog, and must refute a deliberately wrong
+  design. Locally, with `circt-opt` and `yosys` on PATH, run
+  `cargo test --test circt -- --ignored`.
+
+These checks cover combinational logic only. They say nothing about timing,
+placement or a physical device.
 
 ## Toward the canonical front end
 
