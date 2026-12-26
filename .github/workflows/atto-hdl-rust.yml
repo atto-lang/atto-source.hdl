@@ -1,0 +1,65 @@
+name: Rust HDL compiler (atto-hdl) parity and MLIR checks
+on:
+  push:
+    branches: [main, 'feat/**']
+  merge_group:
+    types: [checks_requested]
+  pull_request:
+    paths:
+      - 'crates/atto-hdl/**'
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/atto-hdl-rust.yml'
+permissions:
+  contents: read
+concurrency:
+  group: atto-hdl-rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Establish exact reviewed checkout identity
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          echo "HDL_SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Toolchain versions
+        run: rustc --version && cargo --version && node --version
+      - name: Format and lint
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path crates/atto-hdl/Cargo.toml --check
+          cargo clippy --locked --manifest-path crates/atto-hdl/Cargo.toml --all-targets -- -D warnings
+      - name: Unit, MLIR-semantics and checked-in JS parity corpus tests
+        run: cargo test --locked --manifest-path crates/atto-hdl/Cargo.toml
+      - name: Replay a fresh full recording of the current JS reference
+        run: |
+          set -euo pipefail
+          node crates/atto-hdl/parity/record-js-corpus.mjs --full "$RUNNER_TEMP/js-corpus-full.jsonl"
+          git checkout -- crates/atto-hdl/tests/data/js-corpus.jsonl
+          ATTO_HDL_PARITY_CORPUS="$RUNNER_TEMP/js-corpus-full.jsonl" \
+            cargo test --locked --manifest-path crates/atto-hdl/Cargo.toml --test js_parity -- --nocapture
+      - name: Rust and JS compilers emit identical pinned add8 RTL
+        run: |
+          set -euo pipefail
+          cargo run --locked --quiet --manifest-path crates/atto-hdl/Cargo.toml -- \
+            tests/fixtures/add8.atto "$RUNNER_TEMP/add8.rust.sv"
+          diff -u tests/fixtures/add8.generated.sv "$RUNNER_TEMP/add8.rust.sv"
+          cargo run --locked --quiet --manifest-path crates/atto-hdl/Cargo.toml -- \
+            --emit=mlir tests/fixtures/add8.atto "$RUNNER_TEMP/add8.mlir"
+          cat "$RUNNER_TEMP/add8.mlir"
