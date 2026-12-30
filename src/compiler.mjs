@@ -1,3 +1,6 @@
+// Generated subset of atto-common-source diagnostics.mjs
+const E_BANG_KEYWORD_WHITESPACE = "E_BANG_KEYWORD_WHITESPACE";
+const E_REMOVED_RT_FAIL = "E_REMOVED_RT_FAIL";
 import {isProxy} from 'node:util/types';
 import {isClosedQuantityProfile,foldClosedQuantity} from './closed_quantity.mjs';
 /** Experimental standalone Oreslang fixed-width source -> combinational SystemVerilog.
@@ -102,6 +105,15 @@ function prepareHardwareSource(source) {
       const start=i++;
       while(i<source.length&&isPart(source[i]))i++;
       const word=source.slice(start,i);
+      // Keyword bangs need ASCII whitespace after the complete suffix.
+      const at=i;
+      if(['trap','throw','raise','panic','copy','take','move','borrow','share','pin','drop','pipe','rpipe','stop','expand'].includes(word) &&
+         source[at]==='!' && source[at+1]!=='=' &&
+         !/^!eq(?![A-Za-z0-9_])/.test(source.slice(at))) {
+        const after=at+((word==='copy' && source[at+1]==='!') || (word==='trap' && source[at+1]==='?') ? 2 : 1);
+        if(!/[ \t\r\n\v\f]/.test(source[after]??''))
+          fail(E_BANG_KEYWORD_WHITESPACE,{offset:start},'whitespace required after bang keyword');
+      }
       // Shared ordinary/strict admission. Comments are trivia, literals
       // and punctuation break the declaration-word sequence.
       if(word==='actor'){
@@ -116,7 +128,7 @@ function prepareHardwareSource(source) {
       }
       // Removed pseudo-operation; trivia is skipped, literals/punctuation reset the pair.
       if(word==='fail'&&previous==='id'&&headerWords.at(-1)==='rt')
-        fail('E_REMOVED_RT_FAIL',{offset:start},'use typed throw! or raise!; no RTL fallback');
+        fail(E_REMOVED_RT_FAIL,{offset:start},'use typed throw! or raise!; no RTL fallback');
       headerWords.push(word);
       if(headerWords.length>16)headerWords.shift();
       // Both strict and ordinary compilation share this trivia-aware admission.
@@ -167,16 +179,6 @@ function lexMasked(source,masked){
   for(const m of masked.matchAll(re)) {
     const value=m[0];
     if(/^\s+$/.test(value)) continue;
-    // Keyword bangs need ASCII whitespace after the complete suffix.
-    const at=m.index+value.length;
-    if(['trap','throw','raise','panic','copy','take','move','borrow','share','pin','drop','pipe','rpipe','stop','expand'].includes(value) &&
-       source[at]==='!' && source[at+1]!=='=' &&
-       !/^!eq(?![A-Za-z0-9_])/.test(source.slice(at))) {
-      const after=at+(value==='copy' && source[at+1]==='!' ? 2 : 1);
-      if(!/[ \t\r\n\v\f]/.test(source[after]??''))
-        fail('E_BANG_KEYWORD_WHITESPACE',{offset:m.index},'whitespace required after bang keyword');
-    }
-
     if(['copy','take','move','borrow','share'].includes(value) &&
        source[m.index+value.length]==='!' &&
        source[m.index+value.length+1]!=='=' &&
