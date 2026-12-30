@@ -1,0 +1,140 @@
+{
+  "schema": "atto-diagnostic-catalog-v1",
+  "owner": "hdl",
+  "source_revision": "b1da4768f6dd1b87f68b9a0b91026768eb8ae2fd",
+  "definitions": [
+    {
+      "code": "E_HDL_MISSING_INITIALIZER",
+      "title": "Missing initializer",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_MISSING_INITIALIZER"
+    },
+    {
+      "code": "E_HDL_NAMESPACE_ARITY",
+      "title": "Namespace arity",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_NAMESPACE_ARITY"
+    },
+    {
+      "code": "E_HDL_NAMESPACE_LITERAL",
+      "title": "Namespace literal",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_NAMESPACE_LITERAL"
+    },
+    {
+      "code": "E_HDL_NAMESPACE_PROFILE",
+      "title": "Namespace profile",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_NAMESPACE_PROFILE"
+    },
+    {
+      "code": "E_HDL_REFINEMENT_EMPTY",
+      "title": "Refinement empty",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_REFINEMENT_EMPTY"
+    },
+    {
+      "code": "E_HDL_REFINEMENT_POSTCONDITION",
+      "title": "Refinement postcondition",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_REFINEMENT_POSTCONDITION"
+    },
+    {
+      "code": "E_HDL_REFINEMENT_PRECONDITION",
+      "title": "Refinement precondition",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_REFINEMENT_PRECONDITION"
+    },
+    {
+      "code": "E_HDL_UNIT_ATTACHMENT",
+      "title": "Unit attachment",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_ATTACHMENT"
+    },
+    {
+      "code": "E_HDL_UNIT_DIMENSION",
+      "title": "Unit dimension",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_DIMENSION"
+    },
+    {
+      "code": "E_HDL_UNIT_DUPLICATE",
+      "title": "Unit duplicate",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_DUPLICATE"
+    },
+    {
+      "code": "E_HDL_UNIT_ERASURE",
+      "title": "Unit erasure",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_ERASURE"
+    },
+    {
+      "code": "E_HDL_UNIT_INEXACT",
+      "title": "Unit inexact",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_INEXACT"
+    },
+    {
+      "code": "E_HDL_UNIT_LIMIT",
+      "title": "Unit limit",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_LIMIT"
+    },
+    {
+      "code": "E_HDL_UNIT_NAME",
+      "title": "Unit name",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_NAME"
+    },
+    {
+      "code": "E_HDL_UNIT_RANGE",
+      "title": "Unit range",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_RANGE"
+    },
+    {
+      "code": "E_HDL_UNIT_SCALE",
+      "title": "Unit scale",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNIT_SCALE"
+    },
+    {
+      "code": "E_HDL_UNSAFE_UNSUPPORTED",
+      "title": "Unsafe unsupported",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_UNSAFE_UNSUPPORTED"
+    },
+    {
+      "code": "E_HDL_VERIFY_UNPROVEN",
+      "title": "Verify unproven",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_VERIFY_UNPROVEN"
+    },
+    {
+      "code": "E_HDL_VERIFY_UNSUPPORTED",
+      "title": "Verify unsupported",
+      "families": [],
+      "kind": "Backend",
+      "legacy": "E_VERIFY_UNSUPPORTED"
+    }
+  ]
+}
