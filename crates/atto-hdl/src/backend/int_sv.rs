@@ -6,6 +6,7 @@ use crate::int_hir::{
     Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
     Value,
 };
+use crate::steps::{Op, Steps};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -15,13 +16,16 @@ pub fn emit(library: &Library) -> String {
          // int is signed 64-bit and bool is one bit\n\
          // Checked arithmetic: on overflow out_fault is 1 and out_result is 0\n",
     );
-    for f in library.functions() {
+    for f in library.functions().iter().filter(|f| !f.needs_cycles()) {
         out.push('\n');
         module(f, &mut out);
     }
     for a in library.actors() {
         out.push('\n');
-        turn_module(a, &mut out);
+        match &a.steps {
+            None => turn_module(a, &mut out),
+            Some(steps) => steps_module(a, steps, &mut out),
+        }
         out.push('\n');
         actor(a, &mut out);
     }
@@ -140,6 +144,98 @@ fn turn_module(a: &Actor, out: &mut String) {
     }
     for (s, v) in a.state.iter().zip(&values[1..]) {
         let _ = writeln!(out, "    assign out_state_{} = {v};", s.name);
+    }
+    out.push_str("endmodule\n");
+}
+
+/// One turn divided into steps. The outputs are valid in its last cycle.
+///
+/// The inputs do not change during a turn, so every register can take a new
+/// value on every edge: it is right from the end of its step on.
+fn steps_module(a: &Actor, steps: &Steps, out: &mut String) {
+    let mut ports = vec!["    input logic clk".to_string()];
+    for p in a.turn_inputs() {
+        ports.push(format!("    input {} in_{}", logic(p.ty), p.name));
+    }
+    for p in a.turn_outputs() {
+        ports.push(format!("    output {} out_{}", logic(p.ty), p.name));
+    }
+    let name = &a.name;
+    let _ = writeln!(out, "module ores_{name}_turn(\n{}\n);", ports.join(",\n"));
+    let nodes = &steps.nodes;
+    let kept = steps.kept();
+    // How a step reads a value.
+    let read = |id: usize, step: u32| match &nodes[id].op {
+        Op::Input(name) => format!("in_{name}"),
+        _ if steps.is_earlier(id, step) => format!("r_{id}"),
+        _ => format!("v_{id}"),
+    };
+    let bits = |width: u32| match width {
+        1 => String::new(),
+        _ => format!(" [{}:0]", width - 1),
+    };
+    let mut step = 0;
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|&id| nodes[id].step);
+    for id in order {
+        let n = &nodes[id];
+        let get = |id: &usize| read(*id, n.step);
+        // A signed operand is written so that SystemVerilog extends its sign.
+        let number = |id: &usize, signed: bool| match signed {
+            true => format!("$signed({})", get(id)),
+            false => get(id),
+        };
+        let v = match &n.op {
+            Op::Input(_) => continue,
+            Op::Const(v) => format!("{}'h{v:x}", n.width),
+            Op::Add(a, b) => format!("{} + {}", get(a), get(b)),
+            Op::Sub(a, b) => format!("{} - {}", get(a), get(b)),
+            Op::Mul { signed, a, b } => {
+                format!("{} * {}", number(a, *signed), number(b, *signed))
+            }
+            Op::Extract { of, low } if n.width == 1 => format!("{}[{low}]", get(of)),
+            Op::Extract { of, low } => format!("{}[{}:{low}]", get(of), low + n.width - 1),
+            Op::Concat { high, low } => format!("{{{}, {}}}", get(high), get(low)),
+            Op::Extend { signed, of } => {
+                let width = nodes[*of].width;
+                let extra = n.width - width;
+                match (signed, width) {
+                    (false, _) => format!("{{{extra}'h0, {}}}", get(of)),
+                    (true, 1) => format!("{{{}{{{}}}}}", n.width, get(of)),
+                    (true, _) => {
+                        format!("{{{{{extra}{{{0}[{1}]}}}}, {0}}}", get(of), width - 1)
+                    }
+                }
+            }
+            Op::Less { signed, a, b } => {
+                format!("{} < {}", number(a, *signed), number(b, *signed))
+            }
+            Op::Eq(a, b) => format!("{} == {}", get(a), get(b)),
+            Op::And(a, b) => format!("{} & {}", get(a), get(b)),
+            Op::Or(a, b) => format!("{} | {}", get(a), get(b)),
+            Op::Xor(a, b) => format!("{} ^ {}", get(a), get(b)),
+            Op::Not(a) => format!("~{}", get(a)),
+            Op::Mux { cond, yes, no } => format!("{} ? {} : {}", get(cond), get(yes), get(no)),
+        };
+        if n.step > step {
+            step = n.step;
+            let _ = writeln!(out, "    // From cycle {step}");
+        }
+        let _ = writeln!(out, "    wire{} v_{id} = {v};", bits(n.width));
+        if kept[id] {
+            let _ = writeln!(out, "    logic{} r_{id};", bits(n.width));
+        }
+    }
+    if kept.contains(&true) {
+        out.push_str("    always_ff @(posedge clk) begin\n");
+        for id in (0..nodes.len()).filter(|&id| kept[id]) {
+            let _ = writeln!(out, "        r_{id} <= v_{id};");
+        }
+        out.push_str("    end\n");
+    }
+    let last = steps.last();
+    for (name, id) in &steps.outputs {
+        let _ = writeln!(out, "    assign out_{name} = {};", read(*id, last));
     }
     out.push_str("endmodule\n");
 }
@@ -282,6 +378,26 @@ fn actor(a: &Actor, out: &mut String) {
         Some(_) => "a message",
     };
     pins.push(".out_fault(failed)".into());
+    let ready = format!("count != {width}'d0 && !faulted && (!{full} || out_ready)");
+    let mut run = format!("    wire run = {ready};");
+    let (mut first_step, mut next_step) = (String::new(), String::new());
+    if a.cycles > 1 {
+        pins.insert(0, ".clk(clk)".into());
+        let (width, last) = (step_width(a.cycles), a.cycles - 1);
+        let _ = writeln!(regs, "    // Cycles that the current turn has used.");
+        let _ = writeln!(regs, "    logic [{}:0] step;", width - 1);
+        run = format!(
+            "    // All of this stays true until the turn ends, so a turn never pauses.
+    wire busy = {ready};
+    // Everything that a turn does happens at the end of its last cycle.
+    wire run = step == {width}'d{last};"
+        );
+        first_step = "            step <= 0;\n".into();
+        next_step = format!(
+            "            if (run) step <= 0;
+            else if (busy) step <= step + {width}'d1;\n"
+        );
+    }
     let _ = write!(
         out,
         "module ores_{name}(
@@ -293,7 +409,7 @@ fn actor(a: &Actor, out: &mut String) {
     assign in_ready = !rst && count != {width}'d{capacity};
 {shown}    assign fault = !rst && faulted;
     // A turn needs a message, a working actor and somewhere to put {output}.
-    wire run = count != {width}'d0 && !faulted && (!{full} || out_ready);
+{run}
     wire push = in_valid && in_ready;
     wire [{high}:0] left = run ? count - {width}'d1 : count;
 {outputs}    logic failed;
@@ -301,10 +417,10 @@ fn actor(a: &Actor, out: &mut String) {
     always_ff @(posedge clk) begin
         if (rst) begin
             count <= 0;
-{resets}{slot_resets}            faulted <= 0;
+{first_step}{resets}{slot_resets}            faulted <= 0;
         end else begin
             count <= push ? left + {width}'d1 : left;
-{shifts}{commits}            if (run) begin
+{next_step}{shifts}{commits}            if (run) begin
 {stage}            end else if (out_ready) begin
 {clear}            end
             faulted <= run ? failed : faulted && !restart;
@@ -383,6 +499,11 @@ pub(super) fn stages<'a>(p: &Pipeline, library: &'a Library) -> Vec<&'a Actor> {
 /// Fields of the message class that a stage emits.
 pub(super) fn emitted(a: &Actor) -> &[Param] {
     &a.emission.as_ref().expect("a stage emits").message
+}
+
+/// Bits that count the cycles of a turn, from 0.
+pub(super) fn step_width(cycles: u32) -> u32 {
+    u32::BITS - (cycles - 1).leading_zeros()
 }
 
 /// Bits that hold 0 to `capacity`.

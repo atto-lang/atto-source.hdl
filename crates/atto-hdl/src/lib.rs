@@ -20,6 +20,7 @@ pub mod error;
 pub mod frontend;
 pub mod hir;
 pub mod int_hir;
+pub mod steps;
 
 pub mod backend {
     pub mod int_mlir;

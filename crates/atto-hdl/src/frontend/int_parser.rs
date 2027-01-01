@@ -10,6 +10,8 @@ use crate::int_hir::{
     Actor, ArithOp, CmpOp, Emission, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline,
     StateField, Turn, Ty, Value, MAX_MULTIPLY_BITS,
 };
+use crate::steps::{self, Refused};
+use std::cell::Cell;
 
 const MAX_PARAMS: usize = 16;
 const MAX_EXPR_NODES: usize = 1024;
@@ -66,6 +68,7 @@ const MAX_INSTANCES: usize = 4096;
 /// Every queued message is held in registers.
 const MAX_MAILBOX: usize = 64;
 const MAX_STAGES: usize = 16;
+const MAX_TURN_CYCLES: u32 = 1024;
 
 /// `define class Add implements UnaryRequest<int> as val int amount; end`
 struct Message {
@@ -87,6 +90,7 @@ struct ActorHeader {
     name: String,
     at: usize,
     capacity: usize,
+    cycles: u32,
     state: Vec<StateField>,
     /// Name of the `receive` parameter, and its message class.
     mail: String,
@@ -134,6 +138,8 @@ struct Parser<'a> {
     actor: Option<Scope<'a>>,
     /// The class that statements may emit, instead of returning a value.
     emits: Option<&'a Message>,
+    /// Position of the first multiplication too wide for one cycle.
+    wide: Cell<Option<usize>>,
 }
 
 struct Scope<'a> {
@@ -213,6 +219,7 @@ impl<'a> Parser<'a> {
             locals: Vec::new(),
             actor: None,
             emits: None,
+            wide: Cell::new(None),
         }
     }
 }
@@ -279,6 +286,8 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
         }
     }
     let mut functions = Vec::new();
+    // Where each function first needs several cycles, by itself.
+    let mut wide = Vec::new();
     for f in &signatures {
         let mut p = Parser::at(ts, f.body);
         (p.signatures, p.params, p.returns) = (&signatures, &f.params, f.returns);
@@ -292,15 +301,18 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
         if body.depth() > MAX_EXPR_DEPTH {
             return fail("HDL_DEPTH", at, "constructed expression AST depth limit");
         }
+        wide.push(p.wide.get());
         functions.push(Function {
+            needs_cycles: false, // set by `link`
             name: f.name.clone(),
             params: f.params.clone(),
             body,
         });
     }
-    let sizes = link(&mut functions, |k| ts[signatures[k].body].at)?;
+    let sizes = link(&mut functions, &mut wide, |k| ts[signatures[k].body].at)?;
     let pipelines = connect(pipes, &headers)?;
     let mut actors = Vec::new();
+    let mut called = vec![false; functions.len()];
     for h in headers {
         let (message, emits) = roles(&h, &messages)?;
         let parser = |i| {
@@ -308,10 +320,13 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
             p.signatures = &signatures;
             p
         };
+        let mut slow = false;
         let (mut turn, nodes) = match h.body {
             Some(body) => {
                 let mut p = parser(body);
-                (p.handler(&h, message)?, p.nodes)
+                let turn = p.handler(&h, message)?;
+                slow |= p.wide.get().is_some();
+                (turn, p.nodes)
             }
             None => {
                 // No result to use, and the state stays as it is.
@@ -332,6 +347,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                 message: emits.fields.clone(),
                 body: p.emission(&h, message, emits, turn.ty())?,
             });
+            slow |= p.wide.get().is_some();
         }
         let bodies = || [Some(&turn), emission.as_ref().map(|e| &e.body)];
         if bodies()
@@ -348,20 +364,58 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                 let k = functions.iter().position(|f| f.name == name);
                 let k = k.expect("bound call");
                 *flag = functions[k].body.may_fault();
+                slow |= wide[k].is_some();
+                called[k] = true;
                 instances += sizes[k] + 1;
             });
         }
         if instances > MAX_INSTANCES {
             return fail("HDL_CALL_LIMIT", h.at, "too many nested call instances");
         }
-        actors.push(Actor {
+        let mut actor = Actor {
             name: h.name,
             capacity: h.capacity,
+            cycles: h.cycles,
+            steps: None,
             message: message.fields.clone(),
             state: h.state,
             turn,
             emission,
+        };
+        // A turn of one cycle needs no steps, and everything fits in it except
+        // wide multiplication.
+        if slow || actor.cycles > 1 {
+            actor.steps = match steps::divide(&actor, &functions, actor.cycles) {
+                Ok(steps) => Some(steps),
+                Err(Refused::TooLarge) => {
+                    return fail("HDL_CALL_LIMIT", h.at, "the turn is too large to divide");
+                }
+                Err(Refused::Needs(n)) => {
+                    let detail = format!("this turn needs at least turn_cycles({n})");
+                    return fail("HDL_TURN_CYCLES", h.at, detail);
+                }
+            };
+        }
+        actors.push(actor);
+    }
+    // What a called function calls is called too.
+    let mut found: Vec<usize> = (0..called.len()).filter(|&k| called[k]).collect();
+    while let Some(k) = found.pop() {
+        functions[k].body.for_each_call(&mut |name, _| {
+            let callee = signatures.iter().position(|f| f.name == name);
+            let callee = callee.expect("bound call");
+            if !called[callee] {
+                called[callee] = true;
+                found.push(callee);
+            }
         });
+    }
+    if let Some(at) = (0..functions.len()).find_map(|k| wide[k].filter(|_| !called[k])) {
+        let detail = format!(
+            "a multiplication of more than {MAX_MULTIPLY_BITS} bits takes several clock cycles; \
+             call this function from an actor with turn_cycles(n), or multiply constants"
+        );
+        return fail("HDL_MULTIPLY_WIDTH", at, detail);
     }
     Ok(Library {
         functions,
@@ -441,9 +495,14 @@ fn current(s: &StateField) -> Expr {
 }
 
 /// Reject recursion, bound the instance hierarchy, and record which calls can
-/// fault. Callees are finished before their callers. Returns the number of
+/// fault and which functions need several cycles, with the multiplication that is
+/// to blame in `wide`. Callees are finished before their callers. Returns the number of
 /// instances below each function.
-fn link(functions: &mut [Function], at: impl Fn(usize) -> usize) -> Result<Vec<usize>, Fail> {
+fn link(
+    functions: &mut [Function],
+    wide: &mut [Option<usize>],
+    at: impl Fn(usize) -> usize,
+) -> Result<Vec<usize>, Fail> {
     let names: Vec<String> = functions.iter().map(|f| f.name.clone()).collect();
     let index = |name: &str| names.iter().position(|n| n == name).expect("bound call");
     let callees: Vec<Vec<usize>> = functions
@@ -481,6 +540,8 @@ fn link(functions: &mut [Function], at: impl Fn(usize) -> usize) -> Result<Vec<u
         functions[k]
             .body
             .for_each_call(&mut |name, flag| *flag = faults[index(name)]);
+        wide[k] = callees[k].iter().fold(wide[k], |w, &c| w.or(wide[c]));
+        functions[k].needs_cycles = wide[k].is_some();
     }
     Ok(done.into_iter().flatten().map(|(_, n)| n).collect())
 }
@@ -608,25 +669,44 @@ impl<'a> Parser<'a> {
 
     /// A message class, or a serial actor with its attribute.
     fn definition(&mut self) -> Result<Definition, Fail> {
-        let mut capacity = None;
+        let (mut capacity, mut cycles) = (None, None);
         while self.is("#") {
             let at = self.take().at;
             self.expect("[")?;
-            let name = self.take();
-            if name.value != "mailbox_capacity" || capacity.is_some() {
-                let detail = "only one mailbox_capacity attribute is supported";
-                return fail("HDL_ATTRIBUTE", name.at, detail);
+            loop {
+                let name = self.take();
+                let known = match name.value.as_str() {
+                    "mailbox_capacity" => capacity.is_none(),
+                    "turn_cycles" => cycles.is_none(),
+                    _ => false,
+                };
+                if !known {
+                    let detail = "only mailbox_capacity and turn_cycles are supported, once each";
+                    return fail("HDL_ATTRIBUTE", name.at, detail);
+                }
+                self.expect("(")?;
+                let n = self.take().value.parse().unwrap_or(0);
+                if name.value == "turn_cycles" {
+                    if !(1..=MAX_TURN_CYCLES).contains(&n) {
+                        let detail = format!("turn_cycles must be 1 to {MAX_TURN_CYCLES}");
+                        return fail("HDL_TURN_CYCLES", at, detail);
+                    }
+                    cycles = Some(n);
+                } else {
+                    if !(1..=MAX_MAILBOX).contains(&(n as usize)) {
+                        let detail = format!("mailbox_capacity must be 1 to {MAX_MAILBOX}");
+                        return fail("HDL_MAILBOX_CAPACITY", at, detail);
+                    }
+                    capacity = Some(n as usize);
+                }
+                self.expect(")")?;
+                if !self.eat(",") {
+                    break;
+                }
             }
-            self.expect("(")?;
-            let n = self.take().value.parse().unwrap_or(0);
-            if !(1..=MAX_MAILBOX).contains(&n) {
-                let detail = format!("mailbox_capacity must be 1 to {MAX_MAILBOX}");
-                return fail("HDL_MAILBOX_CAPACITY", at, detail);
-            }
-            self.expect(")")?;
             self.expect("]")?;
-            capacity = Some(n);
         }
+        let attributes = capacity.is_some() || cycles.is_some();
         let public = self.eat("pub");
         if !self.is("const") {
             self.expect("define")?;
@@ -634,13 +714,13 @@ impl<'a> Parser<'a> {
                 self.eat("pub");
             }
         }
-        if capacity.is_none() && self.eat("const") {
+        if !attributes && self.eat("const") {
             return self.pipe().map(Definition::Pipe);
         }
         // `unary` says what the message class already requires.
         let mut unary = self.eat("unary");
         let kind = self.take();
-        if kind.value == "class" && capacity.is_none() && !unary {
+        if kind.value == "class" && !attributes && !unary {
             return self.message().map(Definition::Message);
         }
         if kind.value == "actor" {
@@ -659,7 +739,8 @@ impl<'a> Parser<'a> {
             let detail = "a hardware actor needs #[mailbox_capacity(n)]";
             return fail("HDL_MAILBOX_CAPACITY", kind.at, detail);
         };
-        self.actor_header(capacity, unary).map(Definition::Actor)
+        self.actor_header(capacity, cycles.unwrap_or(1), unary)
+            .map(Definition::Actor)
     }
 
     /// `totals = Actor.pipe(Doubler(), Totals());`, where `Totals` alone is
@@ -741,7 +822,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn actor_header(&mut self, capacity: usize, unary: bool) -> Result<ActorHeader, Fail> {
+    fn actor_header(
+        &mut self,
+        capacity: usize,
+        cycles: u32,
+        unary: bool,
+    ) -> Result<ActorHeader, Fail> {
         let at = self.peek().at;
         let name = self.ident()?;
         let receives = match self.eat("receives") {
@@ -766,7 +852,7 @@ impl<'a> Parser<'a> {
             }
         }
         if matches!(self.peek().value.as_str(), "susp" | "suspends") {
-            let detail = "a hardware turn completes on one clock edge and cannot suspend";
+            let detail = "a hardware turn cannot suspend";
             return fail("HDL_ACTOR_SUSPENDS", self.peek().at, detail);
         }
         self.expect("receive")?;
@@ -846,6 +932,7 @@ impl<'a> Parser<'a> {
                 self.expect("end")?;
             }
             return Ok(ActorHeader {
+                cycles,
                 name,
                 at,
                 capacity,
@@ -884,6 +971,7 @@ impl<'a> Parser<'a> {
             name,
             at,
             capacity,
+            cycles,
             state,
             mail,
             message,
@@ -1592,7 +1680,7 @@ impl<'a> Parser<'a> {
             rhs: Box::new(b),
         };
         if ty != IntTy::LITERAL {
-            fold(&mut e, at)?;
+            self.fold(&mut e, at)?;
         }
         Ok(e)
     }
@@ -1771,8 +1859,8 @@ impl<'a> Parser<'a> {
     fn adapt(&self, e: &mut Expr, want: Ty, at: usize) -> Result<(), Fail> {
         match want {
             _ if e.ty() != Ty::LITERAL => Ok(()),
-            Ty::Int(ty) => retype(e, ty, at),
-            Ty::Bool => retype(e, IntTy::INT, at),
+            Ty::Int(ty) => self.retype(e, ty, at),
+            Ty::Bool => self.retype(e, IntTy::INT, at),
         }
     }
 
@@ -1780,6 +1868,52 @@ impl<'a> Parser<'a> {
     fn coerce(&self, e: &mut Expr, want: Ty, at: usize) -> Result<(), Fail> {
         self.adapt(e, want, at)?;
         self.require(e, want, at)
+    }
+
+    /// Replace arithmetic on constants by its value, so a constant overflow is a
+    /// compile error instead of a circuit that always faults. What is left
+    /// becomes hardware, so this also finds multiplications that are too wide
+    /// for one cycle.
+    fn fold(&self, e: &mut Expr, at: usize) -> Result<(), Fail> {
+        let Expr::Arith { op, ty, lhs, rhs } = e else {
+            return Ok(());
+        };
+        if let (Expr::Const(Value::Int(_, a)), Expr::Const(Value::Int(_, b))) = (&**lhs, &**rhs) {
+            match op.apply(*ty, *a, *b) {
+                Some(v) => *e = Expr::Const(Value::Int(*ty, v)),
+                None => return fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
+            }
+        } else if *op == ArithOp::Mul && ty.bits > MAX_MULTIPLY_BITS {
+            self.wide.set(self.wide.get().or(Some(at)));
+        }
+        Ok(())
+    }
+
+    /// Give an untyped literal expression a type. Every literal in it, and every
+    /// step of its arithmetic, must be in range.
+    fn retype(&self, e: &mut Expr, want: IntTy, at: usize) -> Result<(), Fail> {
+        match e {
+            Expr::Const(Value::Int(ty, v)) => {
+                if !want.contains(*v) {
+                    let detail = format!("{v} is out of range for {}", spell(Ty::Int(want)));
+                    return fail("HDL_LITERAL_RANGE", at, detail);
+                }
+                *ty = want;
+            }
+            Expr::Arith { ty, lhs, rhs, .. } => {
+                self.retype(lhs, want, at)?;
+                self.retype(rhs, want, at)?;
+                *ty = want;
+                self.fold(e, at)?;
+            }
+            Expr::If { yes, no, .. } => {
+                self.retype(yes, want, at)?;
+                self.retype(no, want, at)?;
+            }
+            Expr::Let { body, .. } => self.retype(body, want, at)?,
+            _ => unreachable!("other expressions are typed when built"),
+        }
+        Ok(())
     }
 
     fn integer(&self, e: &Expr, at: usize) -> Result<IntTy, Fail> {
@@ -1807,56 +1941,6 @@ impl<'a> Parser<'a> {
 }
 
 const OVERFLOW: &str = "constant is out of range for its type";
-
-/// Replace arithmetic on constants by its value, so a constant overflow is a
-/// compile error instead of a circuit that always faults. What is left becomes
-/// hardware, so this is also where a multiplication can be too wide.
-fn fold(e: &mut Expr, at: usize) -> Result<(), Fail> {
-    let Expr::Arith { op, ty, lhs, rhs } = e else {
-        return Ok(());
-    };
-    if let (Expr::Const(Value::Int(_, a)), Expr::Const(Value::Int(_, b))) = (&**lhs, &**rhs) {
-        match op.apply(*ty, *a, *b) {
-            Some(v) => *e = Expr::Const(Value::Int(*ty, v)),
-            None => return fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
-        }
-    } else if *op == ArithOp::Mul && ty.bits > MAX_MULTIPLY_BITS {
-        let detail = format!(
-            "{} is too wide to multiply in one clock cycle; \
-             use a type of at most {MAX_MULTIPLY_BITS} bits, or constants on both sides",
-            spell(Ty::Int(*ty))
-        );
-        return fail("HDL_MULTIPLY_WIDTH", at, detail);
-    }
-    Ok(())
-}
-
-/// Give an untyped literal expression a type. Every literal in it, and every
-/// step of its arithmetic, must be in range.
-fn retype(e: &mut Expr, want: IntTy, at: usize) -> Result<(), Fail> {
-    match e {
-        Expr::Const(Value::Int(ty, v)) => {
-            if !want.contains(*v) {
-                let detail = format!("{v} is out of range for {}", spell(Ty::Int(want)));
-                return fail("HDL_LITERAL_RANGE", at, detail);
-            }
-            *ty = want;
-        }
-        Expr::Arith { ty, lhs, rhs, .. } => {
-            retype(lhs, want, at)?;
-            retype(rhs, want, at)?;
-            *ty = want;
-            fold(e, at)?;
-        }
-        Expr::If { yes, no, .. } => {
-            retype(yes, want, at)?;
-            retype(no, want, at)?;
-        }
-        Expr::Let { body, .. } => retype(body, want, at)?,
-        _ => unreachable!("other expressions are typed when built"),
-    }
-    Ok(())
-}
 
 fn spell(ty: Ty) -> String {
     match ty {

@@ -54,13 +54,13 @@ struct Design {
     /// About 80% of the speed measured when this was written. Every seed must
     /// reach it, which catches a large loss of speed.
     floor_mhz: f64,
-    /// A script that simulates this design, and its extra argument.
-    simulate: Option<(&'static str, &'static str)>,
+    /// A script that simulates this design, and its extra arguments.
+    simulate: Option<(&'static str, Vec<String>)>,
 }
 
 /// An actor that adds `adds` message fields to its total in one turn. With no
 /// additions it stores the message, which leaves only the actor itself.
-fn adder(adds: usize, capacity: usize) -> String {
+fn adder(adds: usize, capacity: usize, cycles: u32) -> String {
     let fields: String = (0..adds.max(1))
         .map(|k| format!("  val int a{k};\n"))
         .collect();
@@ -75,7 +75,7 @@ fn adder(adds: usize, capacity: usize) -> String {
         "define class Add implements UnaryRequest<int> as
 {fields}end
 
-#[mailbox_capacity({capacity})]
+#[mailbox_capacity({capacity}), turn_cycles({cycles})]
 define serial actor Adder as
   state {{
     let int total: 0
@@ -95,14 +95,14 @@ end
 
 /// An actor that answers with the value of `expr`, over the fields `a` and `b`
 /// of a message and its last answer `s.last`.
-fn scaler(ty: &str, expr: &str) -> String {
+fn scaler(ty: &str, expr: &str, cycles: u32) -> String {
     format!(
         "define class Scale implements UnaryRequest<{ty}> as
   val {ty} a;
   val {ty} b;
 end
 
-#[mailbox_capacity(2)]
+#[mailbox_capacity(2), turn_cycles({cycles})]
 define serial actor Scaler as
   state {{
     let {ty} last: 0
@@ -135,7 +135,7 @@ fn designs() -> Vec<Design> {
             source: fixture("actor-pipeline-v1/level-alarm.atto"),
             backend,
             floor_mhz: 160.0,
-            simulate: Some(("actor-pipeline-rtl.mjs", "")),
+            simulate: Some(("actor-pipeline-rtl.mjs", vec![])),
         });
         all.push(Design {
             label: format!("accumulator ({via})"),
@@ -143,47 +143,70 @@ fn designs() -> Vec<Design> {
             source: fixture("clocked-actor-v1/accumulator.atto"),
             backend,
             floor_mhz: 110.0,
-            simulate: Some(("clocked-actor-rtl.mjs", "2")),
+            simulate: Some(("clocked-actor-rtl.mjs", vec!["2".into()])),
         });
     }
-    for (adds, capacity, floor_mhz) in [
-        (0, 2, 180.0),
-        (2, 2, 85.0),
-        (4, 2, 58.0),
-        (8, 2, 34.0),
-        (1, 16, 90.0),
-        (1, 64, 80.0),
+    for (adds, capacity, cycles, floor_mhz) in [
+        (0, 2, 1, 180.0),
+        (2, 2, 1, 85.0),
+        (4, 2, 1, 58.0),
+        (8, 2, 1, 34.0),
+        (8, 2, 2, 0.0),
+        (8, 2, 4, 0.0),
+        (8, 2, 8, 0.0),
+        (1, 16, 1, 90.0),
+        (1, 64, 1, 80.0),
     ] {
         all.push(Design {
-            label: format!("{adds} int additions, mailbox {capacity}"),
+            label: format!("{adds} int additions, mailbox {capacity}, cycles {cycles}"),
             module: "ores_Adder",
-            source: adder(adds, capacity),
+            source: adder(adds, capacity, cycles),
             backend: Emit::SystemVerilog,
             floor_mhz,
             simulate: None,
         });
     }
     let product = "mail.value.a * mail.value.b";
-    for (ty, floor_mhz) in [("u8", 85.0), ("i8", 70.0), ("u16", 71.0), ("i16", 72.0)] {
+    for (ty, cycles, floor_mhz) in [
+        ("u8", 1, 85.0),
+        ("i8", 1, 70.0),
+        ("u16", 1, 71.0),
+        ("i16", 1, 72.0),
+        ("i16", 2, 0.0),
+        ("u32", 2, 0.0),
+        ("i32", 2, 0.0),
+        ("i32", 3, 0.0),
+        ("i32", 4, 0.0),
+        ("u64", 3, 0.0),
+        ("i64", 3, 0.0),
+        ("i64", 4, 0.0),
+        ("i64", 6, 0.0),
+        ("i64", 8, 0.0),
+    ] {
         for (backend, via) in [(Emit::SystemVerilog, "sv"), (Emit::Mlir, "circt")] {
             all.push(Design {
-                label: format!("{ty} multiplication ({via})"),
+                label: format!("{ty} multiplication, cycles {cycles} ({via})"),
                 module: "ores_Scaler",
-                source: scaler(ty, product),
+                source: scaler(ty, product, cycles),
                 backend,
                 floor_mhz,
-                simulate: Some(("multiply-actor-rtl.mjs", ty)),
+                simulate: Some((
+                    "multiply-actor-rtl.mjs",
+                    vec![ty.into(), cycles.to_string()],
+                )),
             });
         }
     }
-    all.push(Design {
-        label: "i16 multiplication and addition".into(),
-        module: "ores_Scaler",
-        source: scaler("i16", &format!("s.last + {product}")),
-        backend: Emit::SystemVerilog,
-        floor_mhz: 70.0,
-        simulate: None,
-    });
+    for (ty, cycles, floor_mhz) in [("i16", 1, 70.0), ("i32", 4, 0.0), ("i64", 6, 0.0)] {
+        all.push(Design {
+            label: format!("{ty} multiplication and addition, cycles {cycles}"),
+            module: "ores_Scaler",
+            source: scaler(ty, &format!("s.last + {product}"), cycles),
+            backend: Emit::SystemVerilog,
+            floor_mhz,
+            simulate: None,
+        });
+    }
     all
 }
 
@@ -387,10 +410,10 @@ fn synthesize(design: &Design, dir: &Path) -> BTreeMap<String, usize> {
     let top = "read_verilog -sv design.sv top.sv; \
                synth_ecp5 -top top -json top.json; check -assert";
     run("yosys", &["-Q", "-T", "-q", "-p", top], dir);
-    if let Some((script, argument)) = design.simulate {
+    if let Some((script, arguments)) = &design.simulate {
         let script = format!("{ROOT}/tests/{script}");
         let mut args = vec![script.as_str(), "netlist.v"];
-        args.extend((!argument.is_empty()).then_some(argument));
+        args.extend(arguments.iter().map(String::as_str));
         let passed = run("node", &args, dir);
         assert!(passed.contains("_SIM_PASS: "), "{passed}");
         println!("{}, synthesized: {}", design.label, passed.trim());
@@ -479,7 +502,8 @@ fn actors_fit_and_run_on_an_ecp5() {
     }
     // The measurement must notice a longer turn.
     assert!(
-        slowest["8 int additions, mailbox 2"] < slowest["0 int additions, mailbox 2"],
+        slowest["8 int additions, mailbox 2, cycles 1"]
+            < slowest["0 int additions, mailbox 2, cycles 1"],
         "{slowest:?}"
     );
     println!(

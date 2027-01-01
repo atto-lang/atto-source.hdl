@@ -6,6 +6,7 @@
 //! can build a [`Library`], so back ends never see an unchecked program.
 
 pub use crate::hir::EvalError;
+use crate::steps::Steps;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntTy {
@@ -84,8 +85,8 @@ impl Value {
     }
 }
 
-/// A multiplication takes one clock cycle with the rest of its turn. On an ECP5
-/// that allows about 90 MHz for 16 bits, but only about 60 MHz for 32.
+/// The widest multiplication in one clock cycle with the rest of its turn. On an
+/// ECP5 that allows about 90 MHz for 16 bits, but only about 60 MHz for 32.
 pub const MAX_MULTIPLY_BITS: u32 = 16;
 
 /// Checked arithmetic: overflow is a fault, never a wrapped value.
@@ -93,7 +94,7 @@ pub const MAX_MULTIPLY_BITS: u32 = 16;
 pub enum ArithOp {
     Add,
     Sub,
-    /// Only for types of at most [`MAX_MULTIPLY_BITS`] bits.
+    /// On types wider than [`MAX_MULTIPLY_BITS`], only in turns of several cycles.
     Mul,
 }
 
@@ -281,9 +282,11 @@ pub struct Param {
     pub ty: Ty,
 }
 
-/// One function. It becomes one combinational hardware module.
+/// One function. It becomes one combinational hardware module, or part of every
+/// turn that calls it if it needs several cycles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
+    pub(crate) needs_cycles: bool,
     pub(crate) name: String,
     pub(crate) params: Vec<Param>,
     pub(crate) body: Expr,
@@ -298,6 +301,10 @@ impl Function {
     }
     pub fn body(&self) -> &Expr {
         &self.body
+    }
+    /// Whether this has no module of its own.
+    pub fn needs_cycles(&self) -> bool {
+        self.needs_cycles
     }
 }
 
@@ -405,6 +412,10 @@ pub struct Emission {
 pub struct Actor {
     pub name: String,
     pub capacity: usize,
+    /// Clock cycles that every turn takes.
+    pub cycles: u32,
+    /// The logic of a turn of more than one cycle.
+    pub steps: Option<Steps>,
     /// Fields of the message class.
     pub message: Vec<Param>,
     pub state: Vec<StateField>,
@@ -425,6 +436,25 @@ impl Actor {
             ty: s.initial.ty(),
         });
         mail.chain(state).collect()
+    }
+
+    /// Outputs of the turn logic: the reply, or whether to emit and the message,
+    /// then the new state, and whether the turn fails.
+    pub fn turn_outputs(&self) -> Vec<Param> {
+        let param = |name: String, ty| Param { name, ty };
+        let mut list = match &self.emission {
+            None => vec![param("result".into(), self.turn.ty())],
+            Some(e) => {
+                let fields = e.message.iter();
+                let fields = fields.map(|p| param(format!("mail_{}", p.name), p.ty));
+                let emit = std::iter::once(param("emit".into(), Ty::Bool));
+                emit.chain(fields).collect()
+            }
+        };
+        let state = self.state.iter();
+        list.extend(state.map(|s| param(format!("state_{}", s.name), s.initial.ty())));
+        list.push(param("fault".into(), Ty::Bool));
+        list
     }
 }
 
