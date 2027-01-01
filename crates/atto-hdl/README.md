@@ -61,8 +61,53 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
   count as one yet. Shadowing is an error, and variables end with their block
   or arm. Statements and arms nest or follow each other at most 64 deep.
-* Not supported yet: mutable variables, imports, multiplication and division,
-  and clocked state.
+* Not supported yet: mutable variables, imports, multiplication and division.
+
+### Clocked actors
+
+A file in the `int` profile may also define serial actors. Each becomes one
+clocked module, following atto-spec `proposals/clocked-hardware-actors-v1.md`:
+
+```atto
+define class Add implements UnaryRequest<int> as
+  val int amount;
+end
+
+#[mailbox_capacity(2)]
+define serial actor Accumulator as
+  state {
+    let int total: 0
+  }
+
+  receive(ActorMail<Add> mail): void ::
+    val total = self.handle_state(critical-write |s| -> {
+      s.total = s.total + mail.value.amount;
+      return s.total
+    });
+    mail.respond_with(total).or_throw();
+  end
+end
+```
+
+* `ores_Accumulator` has one clock, a synchronous active-high reset, and
+  ready/valid ports for messages (`in_*`) and replies (`out_*`). It completes
+  at most one turn per cycle. `ores_Accumulator_turn` is the logic of one turn.
+* A turn that overflows changes no state, replies with `out_error`, and raises
+  `fault`. The actor then waits for `restart` with its queued mail intact.
+* `mailbox_capacity` is required, from 1 to 64. The mailbox is made of
+  registers, so a large one is expensive.
+* `receive` returns `void` and answers with
+  `mail.respond_with(...).or_throw()`, as atto-spec
+  `decisions/2026-12-31-open-surface-forms.md` (Q9) rules. The answer is one
+  `handle_state` callback, `critical-write` or `critical-read`, passed directly
+  or through a `val`; it cannot be used in a larger expression yet. Inside a
+  statement conditional, every arm must return; an assignment cannot fall
+  through past `fi`.
+* `define serial unary actor` and a `receives Add` clause are accepted.
+* Messages are classes that implement `UnaryRequest<int>` or
+  `UnaryRequest<bool>`. Fields are `int` or `bool`.
+* Not supported yet: sending to other actors, one-way messages, turns of
+  several cycles, and integers of other widths.
 
 ## Evidence
 

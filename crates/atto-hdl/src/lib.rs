@@ -9,10 +9,10 @@
 //!   (`seq`), streaming (ESI/handshake) and FSM lowering.
 //!
 //! A second profile, [`parse_int`] → [`int_hir::Library`], compiles files of
-//! functions over signed 64-bit `int` and `bool`. The reference has no
-//! equivalent.
+//! functions and serial actors over signed 64-bit `int` and `bool`. The
+//! reference has no equivalent.
 //!
-//! Scope today is pure combinational logic only. Unsupported constructs are
+//! Only actors are clocked; everything else is combinational. Unsupported constructs are
 //! rejected, in the scalar profile with the same diagnostic codes as the
 //! reference.
 

@@ -1,6 +1,7 @@
-//! SystemVerilog back end for the `int` profile: one module per function.
+//! SystemVerilog back end for the `int` profile: one module per function, and
+//! two per actor: the logic of a turn, and the registers around it.
 
-use crate::int_hir::{ArithOp, CmpOp, Expr, Function, Library, LogicOp, Ty, Value};
+use crate::int_hir::{Actor, ArithOp, CmpOp, Expr, Function, Library, LogicOp, Turn, Ty, Value};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -13,6 +14,12 @@ pub fn emit(library: &Library) -> String {
     for f in library.functions() {
         out.push('\n');
         module(f, &mut out);
+    }
+    for a in library.actors() {
+        out.push('\n');
+        turn_module(a, &mut out);
+        out.push('\n');
+        actor(a, &mut out);
     }
     out
 }
@@ -58,6 +65,174 @@ fn module(f: &Function, out: &mut String) {
     out.push_str("endmodule\n");
 }
 
+fn literal(v: Value) -> String {
+    match v {
+        Value::Int(v) => format!("64'sh{v:016x}"),
+        Value::Bool(v) => format!("1'b{}", v as u8),
+    }
+}
+
+fn zero(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Int => "64'sd0",
+        Ty::Bool => "1'b0",
+    }
+}
+
+/// One turn as combinational logic. The new state is meaningless on a fault.
+fn turn_module(a: &Actor, out: &mut String) {
+    let mut ports: Vec<String> = a
+        .turn_inputs()
+        .iter()
+        .map(|p| format!("    input {} in_{}", logic(p.ty), p.name))
+        .collect();
+    let mut body = Body::default();
+    let (values, fault) = body.turn(&a.turn);
+    let reply = a.turn.ty();
+    ports.push(format!("    output {} out_result", logic(reply)));
+    for s in &a.state {
+        let ty = logic(s.initial.ty());
+        ports.push(format!("    output {ty} out_state_{}", s.name));
+    }
+    ports.push("    output logic out_fault".into());
+    let fault = fault.unwrap_or_else(|| "1'b0".into());
+    let _ = write!(
+        out,
+        "module ores_{}_turn(\n{}\n);\n{}    assign out_fault = {fault};\n    \
+         assign out_result = out_fault ? {} : {};\n",
+        a.name,
+        ports.join(",\n"),
+        body.wires,
+        zero(reply),
+        values[0],
+    );
+    for (s, v) in a.state.iter().zip(&values[1..]) {
+        let _ = writeln!(out, "    assign out_state_{} = {v};", s.name);
+    }
+    out.push_str("endmodule\n");
+}
+
+/// Mailbox, state, reply and failure flag of a serial actor. The rules are in
+/// atto-spec `proposals/clocked-hardware-actors-v1.md`.
+fn actor(a: &Actor, out: &mut String) {
+    let (name, capacity) = (&a.name, a.capacity);
+    let reply = a.turn.ty();
+    let width = count_width(capacity);
+    let mut ports = vec![
+        "input logic clk".to_string(),
+        "input logic rst".into(),
+        "input logic in_valid".into(),
+    ];
+    for f in &a.message {
+        ports.push(format!("input {} in_{}", logic(f.ty), f.name));
+    }
+    ports.extend([
+        "output logic in_ready".into(),
+        "output logic out_valid".into(),
+        "output logic out_error".into(),
+        format!("output {} out_reply", logic(reply)),
+        "input logic out_ready".into(),
+        "output logic fault".into(),
+        "input logic restart".into(),
+    ]);
+    let mut regs = String::new();
+    let mut resets = String::new();
+    let mut shifts = String::new();
+    let mut commits = String::new();
+    let mut wires = String::new();
+    let mut pins = Vec::new();
+    for f in &a.message {
+        let (f, ty) = (&f.name, logic(f.ty));
+        pins.push(format!(".in_mail_{f}(mail_0_{f})"));
+        for k in 0..capacity {
+            let _ = writeln!(regs, "    {ty} mail_{k}_{f};");
+            let _ = writeln!(resets, "            mail_{k}_{f} <= 0;");
+            let _ = writeln!(
+                shifts,
+                "            if (push && left == {width}'d{k}) mail_{k}_{f} <= in_{f};"
+            );
+            if k + 1 < capacity {
+                let _ = writeln!(
+                    shifts,
+                    "            else if (run) mail_{k}_{f} <= mail_{}_{f};",
+                    k + 1
+                );
+            }
+        }
+    }
+    for s in &a.state {
+        let (ty, initial) = (logic(s.initial.ty()), literal(s.initial));
+        let s = &s.name;
+        let _ = writeln!(regs, "    {ty} state_{s};");
+        let _ = writeln!(resets, "            state_{s} <= {initial};");
+        let _ = writeln!(wires, "    {ty} next_{s};");
+        let _ = writeln!(
+            commits,
+            "            if (run && !failed) state_{s} <= next_{s};"
+        );
+        pins.push(format!(".in_state_{s}(state_{s})"));
+        pins.push(format!(".out_state_{s}(next_{s})"));
+    }
+    pins.push(".out_result(result)".into());
+    pins.push(".out_fault(failed)".into());
+    let _ = write!(
+        out,
+        "module ores_{name}(
+    {ports}
+);
+    // mail_0 is the oldest of `count` messages.
+    logic [{high}:0] count;
+{regs}    logic reply_full;
+    logic reply_error;
+    {ty} reply;
+    logic faulted;
+    assign in_ready = !rst && count != {width}'d{capacity};
+    assign out_valid = !rst && reply_full;
+    assign out_error = reply_error;
+    assign out_reply = reply;
+    assign fault = !rst && faulted;
+    // A turn needs a message, a working actor and somewhere to put the reply.
+    wire run = count != {width}'d0 && !faulted && (!reply_full || out_ready);
+    wire push = in_valid && in_ready;
+    wire [{high}:0] left = run ? count - {width}'d1 : count;
+    {ty} result;
+    logic failed;
+{wires}    ores_{name}_turn turn({pins});
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            count <= 0;
+{resets}            reply_full <= 0;
+            reply_error <= 0;
+            reply <= 0;
+            faulted <= 0;
+        end else begin
+            count <= push ? left + {width}'d1 : left;
+{shifts}{commits}            if (run) begin
+                reply_full <= 1;
+                reply_error <= failed;
+                reply <= result;
+            end else if (out_ready) begin
+                reply_full <= 0;
+                reply_error <= 0;
+                reply <= 0;
+            end
+            faulted <= run ? failed : faulted && !restart;
+        end
+    end
+endmodule
+",
+        ports = ports.join(",\n    "),
+        high = width - 1,
+        ty = logic(reply),
+        pins = pins.join(", "),
+    );
+}
+
+/// Bits that hold 0 to `capacity`.
+pub(super) fn count_width(capacity: usize) -> u32 {
+    (usize::BITS - capacity.leading_zeros()).max(2)
+}
+
 #[derive(Default)]
 struct Body {
     wires: String,
@@ -67,29 +242,59 @@ struct Body {
 }
 
 impl Body {
+    /// Returns the reply, then each new state field, and the fault condition.
+    fn turn(&mut self, t: &Turn) -> (Vec<String>, Option<String>) {
+        match t {
+            Turn::Let { name, value, body } => {
+                let fault = self.bind(name, value);
+                let (values, f) = self.turn(body);
+                (values, either(fault, f))
+            }
+            Turn::If { cond, yes, no } => {
+                let (c, fault) = self.lower(cond);
+                let (yes, fy) = self.turn(yes);
+                let (no, fnn) = self.turn(no);
+                let pairs = yes.iter().zip(&no);
+                let values = pairs.map(|(y, n)| format!("({c} ? {y} : {n})")).collect();
+                (values, either(fault, select_fault(&c, fy, fnn)))
+            }
+            Turn::Done { reply, state } => {
+                let (value, mut fault) = self.lower(reply);
+                let mut values = vec![value];
+                for e in state {
+                    let (v, f) = self.lower(e);
+                    values.push(v);
+                    fault = either(fault, f);
+                }
+                (values, fault)
+            }
+        }
+    }
+
+    /// Give a variable its own wire; returns the fault of its value.
+    fn bind(&mut self, name: &str, value: &Expr) -> Option<String> {
+        let ty = logic(value.ty()).replace("logic", "wire");
+        let (v, fault) = self.lower(value);
+        let wire = format!("l_{}", self.next);
+        self.next += 1;
+        let _ = writeln!(self.wires, "    {ty} {wire} = {v};");
+        self.locals.insert(name.to_string(), wire);
+        fault
+    }
+
     /// Returns the value and the condition under which computing it faults.
     /// Every `int` operand is a signed 64-bit name or literal, so comparisons are
     /// signed and the 65-bit wires below sign-extend their operands.
     fn lower(&mut self, e: &Expr) -> (String, Option<String>) {
-        let either = |a: Option<String>, b: Option<String>| match (a, b) {
-            (Some(a), Some(b)) => Some(format!("({} | {})", a, b)),
-            (a, b) => a.or(b),
-        };
         match e {
             Expr::Input { name, .. } => (format!("in_{}", name), None),
             Expr::Local { name, .. } => (self.locals[name].clone(), None),
             Expr::Let { name, value, body } => {
-                let ty = logic(value.ty()).replace("logic", "wire");
-                let (v, fv) = self.lower(value);
-                let wire = format!("l_{}", self.next);
-                self.next += 1;
-                let _ = writeln!(self.wires, "    {ty} {wire} = {v};");
-                self.locals.insert(name.clone(), wire);
+                let fv = self.bind(name, value);
                 let (v, fb) = self.lower(body);
                 (v, either(fv, fb))
             }
-            Expr::Const(Value::Int(v)) => (format!("64'sh{:016x}", v), None),
-            Expr::Const(Value::Bool(v)) => (format!("1'b{}", *v as u8), None),
+            Expr::Const(v) => (literal(*v), None),
             Expr::Arith { op, lhs, rhs } => {
                 let (a, fa) = self.lower(lhs);
                 let (b, fb) = self.lower(rhs);
@@ -139,11 +344,7 @@ impl Body {
                 let (c, fc) = self.lower(cond);
                 let (y, fy) = self.lower(yes);
                 let (n, fnn) = self.lower(no);
-                // Only the selected arm can fault.
-                let arm = (fy.is_some() || fnn.is_some()).then(|| {
-                    let or_zero = |f: Option<String>| f.unwrap_or_else(|| "1'b0".into());
-                    format!("({} ? {} : {})", c, or_zero(fy), or_zero(fnn))
-                });
+                let arm = select_fault(&c, fy, fnn);
                 (format!("({} ? {} : {})", c, y, n), either(fc, arm))
             }
             Expr::Call {
@@ -174,5 +375,18 @@ impl Body {
                 (format!("r_{n}"), fault)
             }
         }
+    }
+}
+
+/// Only the selected arm can fault.
+fn select_fault(c: &str, yes: Option<String>, no: Option<String>) -> Option<String> {
+    let or_zero = |f: Option<String>| f.unwrap_or_else(|| "1'b0".into());
+    (yes.is_some() || no.is_some()).then(|| format!("({c} ? {} : {})", or_zero(yes), or_zero(no)))
+}
+
+fn either(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("({a} | {b})")),
+        (a, b) => a.or(b),
     }
 }

@@ -26,7 +26,7 @@ const SINGLE_PUNCT: &str = "()+-,;.:{}[]~&|^?";
 const BULLET: char = '\u{2022}';
 
 /// Operators of the `int` profile. The scalar profile rejects all of them.
-const INT_OPERATORS: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "<", ">", "!", "="];
+const INT_OPERATORS: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "<", ">", "!", "=", "#"];
 
 fn is_admitted_token(v: &str) -> bool {
     let mut cs = v.chars();
@@ -230,7 +230,8 @@ pub(crate) fn lex(src: &Source, int_profile: bool) -> Result<Vec<Token>, Fail> {
                 );
             }
         }
-        if v == "actor" {
+        // The `int` profile parses these itself.
+        if v == "actor" && !int_profile {
             let mut j = tokens.len();
             while j > 0 && ACTOR_MODIFIERS.contains(&tokens[j - 1].value.as_str()) {
                 j -= 1;
@@ -250,12 +251,12 @@ pub(crate) fn lex(src: &Source, int_profile: bool) -> Result<Vec<Token>, Fail> {
         };
         if (declaration && v == "supervisor")
             || v == "spawn"
-            || (matches!(v, "receive" | "ActorGroup" | "Topic" | "Subscription")
-                && next == Some('('))
+            || (!int_profile
+                && (v == "receive" && next == Some('(') || v == "ActorMail" && next == Some('<')))
+            || (matches!(v, "ActorGroup" | "Topic" | "Subscription") && next == Some('('))
             || (matches!(
                 v,
-                "ActorMail"
-                    | "ActorGroup"
+                "ActorGroup"
                     | "Topic"
                     | "Subscription"
                     | "ProxyActor"
@@ -326,7 +327,7 @@ pub(crate) fn lex(src: &Source, int_profile: bool) -> Result<Vec<Token>, Fail> {
 /// Declaration-level refusals over the whole token stream (port of
 /// `rejectSingletonDeclarations`, `rejectExecutionDomains` and
 /// `rejectHybridActorMemory`, in that order).
-pub(crate) fn reject_declarations(ts: &[Token]) -> Result<(), Fail> {
+pub(crate) fn reject_declarations(ts: &[Token], int_profile: bool) -> Result<(), Fail> {
     let val = |k: usize| ts.get(k).map(|t| t.value.as_str());
     for i in 0..ts.len() {
         let mut at = i;
@@ -386,7 +387,7 @@ pub(crate) fn reject_declarations(ts: &[Token]) -> Result<(), Fail> {
         if val(p) == Some("pub") {
             p += 1;
         }
-        if matches!(val(p), Some("class" | "actor")) {
+        if !int_profile && matches!(val(p), Some("class" | "actor")) {
             return fail(
                 "HDL_ACTOR_MEMORY_UNSUPPORTED",
                 ts[p].at,

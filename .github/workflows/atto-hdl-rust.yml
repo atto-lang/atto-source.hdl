@@ -66,7 +66,7 @@ jobs:
           cat "$RUNNER_TEMP/add8.mlir"
   circt:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -86,8 +86,8 @@ jobs:
           set -euo pipefail
           test -z "$(git status --porcelain)"
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
-      - name: Install Yosys
-        run: sudo apt-get update && sudo apt-get install -y yosys
+      - name: Install Yosys and Icarus Verilog
+        run: sudo apt-get update && sudo apt-get install -y yosys iverilog
       - name: Install pinned CIRCT
         run: |
           set -euo pipefail
@@ -109,3 +109,21 @@ jobs:
           grep -F 'CIRCT_EQUIVALENCE_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'CORE_TYPES_RTL_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'INT_PROFILE_PASS:' "$RUNNER_TEMP/circt.log"
+          grep -F 'CLOCKED_ACTOR_PASS:' "$RUNNER_TEMP/circt.log"
+      - name: Simulate a clocked actor from both back ends
+        run: |
+          set -euo pipefail
+          for capacity in 1 2 3; do
+            source="$RUNNER_TEMP/accumulator-$capacity.atto"
+            sed "s/mailbox_capacity(2)/mailbox_capacity($capacity)/" \
+              tests/fixtures/clocked-actor-v1/accumulator.atto > "$source"
+            grep -F "mailbox_capacity($capacity)" "$source"
+            for emit in sv mlir; do
+              cargo run --locked --quiet --manifest-path crates/atto-hdl/Cargo.toml -- \
+                --profile=int --emit=$emit "$source" "$RUNNER_TEMP/accumulator-$capacity.$emit"
+            done
+            circt-opt "$RUNNER_TEMP/accumulator-$capacity.mlir" --lower-seq-to-sv \
+              --export-verilog -o /dev/null > "$RUNNER_TEMP/accumulator-$capacity.circt.sv"
+            node tests/clocked-actor-rtl.mjs "$RUNNER_TEMP/accumulator-$capacity.sv" "$capacity"
+            node tests/clocked-actor-rtl.mjs "$RUNNER_TEMP/accumulator-$capacity.circt.sv" "$capacity"
+          done

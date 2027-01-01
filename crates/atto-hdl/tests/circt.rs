@@ -45,7 +45,13 @@ fn run(tool: &str, args: &[&str], dir: &Path) -> (bool, String, String) {
 /// Export MLIR to Verilog with CIRCT.
 fn export_verilog(mlir_text: &str, dir: &Path) -> String {
     std::fs::write(dir.join("design.mlir"), mlir_text).unwrap();
-    let args = ["design.mlir", "--export-verilog", "-o", "/dev/null"];
+    let args = [
+        "design.mlir",
+        "--lower-seq-to-sv",
+        "--export-verilog",
+        "-o",
+        "/dev/null",
+    ];
     let (ok, stdout, stderr) = run("circt-opt", &args, dir);
     assert!(ok, "circt-opt failed:\n{}\n{}", stderr, mlir_text);
     assert!(
@@ -375,4 +381,154 @@ fn int_profile_operators_are_proved_for_all_inputs() {
     }
     assert_eq!(refuted, 6);
     println!("INT_PROFILE_PASS: {proofs} proofs; {refuted} mutants refuted");
+}
+
+/// Actors behave as specified on every input sequence of `STEPS` cycles.
+///
+/// The reference never reuses a mailbox slot: it logs every accepted message
+/// and counts accepted messages and turns. The actor's arithmetic is kept
+/// simple here, since the proofs above cover the operators.
+#[test]
+#[ignore = "needs circt-opt and yosys"]
+fn clocked_actors_match_the_specified_protocol() {
+    const STEPS: usize = 9;
+    const SOURCE: &str = "
+        define class Put implements UnaryRequest<int> as
+          val int value_in;
+          val bool keep;
+        end
+        #[mailbox_capacity(CAP)]
+        define serial actor Cell as
+          state { let int held: 7; }
+          receive(ActorMail<Put> mail): void ::
+            mail.respond_with(self.handle_state(critical-write |s| -> {
+              val old = s.held;
+              if mail.value.keep { return old; }
+              s.held = mail.value.value_in;
+              val int checked = s.held + 1;
+              return old;
+            })).or_throw();
+          end
+        end";
+    const GOLD: &str = "
+        module gold(input clk, input rst, input in_valid, input [63:0] in_value_in,
+                    input in_keep, output in_ready, output out_valid, output out_error,
+                    output [63:0] out_reply, input out_ready, output fault, input restart);
+          reg [64:0] log [0:15];
+          reg [3:0] accepted, turns;
+          reg [63:0] held, reply;
+          reg waiting, error, stopped;
+          wire [3:0] queued = accepted - turns;
+          wire [64:0] mail = log[turns];
+          wire turn = queued != 0 & ~stopped & (~waiting | out_ready);
+          wire fails = ~mail[64] & mail[63:0] == {1'b0, {63{1'b1}}};
+          assign in_ready = ~rst & queued < CAP;
+          assign out_valid = ~rst & waiting;
+          assign out_error = error;
+          assign out_reply = reply;
+          assign fault = ~rst & stopped;
+          always @(posedge clk) begin
+            if (in_valid & in_ready) begin
+              log[accepted] <= {in_keep, in_value_in};
+              accepted <= accepted + 4'd1;
+            end
+            if (out_ready) begin waiting <= 0; error <= 0; reply <= 0; end
+            if (restart) stopped <= 0;
+            if (turn) begin
+              turns <= turns + 4'd1;
+              waiting <= 1;
+              error <= fails;
+              reply <= fails ? 64'd0 : held;
+              if (fails) stopped <= 1;
+              else if (~mail[64]) held <= mail[63:0];
+            end
+            if (rst) begin
+              accepted <= 0; turns <= 0; held <= 7;
+              reply <= 0; waiting <= 0; error <= 0; stopped <= 0;
+            end
+          end
+        endmodule
+        // Starts with a reset; more resets may follow at any time.
+        module check(input clk, input again, input in_valid, input [63:0] in_value_in,
+                     input in_keep, input out_ready, input restart);
+          reg started = 0;
+          always @(posedge clk) started <= 1;
+          wire rst = again | ~started;
+          wire [67:0] a, b;
+          gold g(clk, rst, in_valid, in_value_in, in_keep,
+                 a[0], a[1], a[2], a[66:3], out_ready, a[67], restart);
+          ores_Cell d(.clk(clk), .rst(rst), .in_valid(in_valid), .in_value_in(in_value_in),
+                      .in_keep(in_keep), .in_ready(b[0]), .out_valid(b[1]), .out_error(b[2]),
+                      .out_reply(b[66:3]), .out_ready(out_ready), .fault(b[67]),
+                      .restart(restart));
+          always @* if (started) assert(a == b);
+        endmodule";
+    // What each deliberately wrong design does.
+    const MUTANTS: &[(&str, &str, &str)] = &[
+        ("commits a failed turn", "if (run && !failed)", "if (run)"),
+        ("runs while failed", "&& !faulted &&", "&&"),
+        (
+            "overwrites a waiting reply",
+            "(!reply_full || out_ready)",
+            "1'b1",
+        ),
+        ("accepts when full", "count != 2'd2", "1'b1"),
+        ("never recovers", "faulted && !restart", "faulted"),
+        ("keeps mail on reset", "count <= 0;", "count <= count;"),
+        (
+            "resets to the wrong state",
+            "state_held <= 64'sh0000000000000007",
+            "state_held <= 0",
+        ),
+        (
+            "loses mail sent during a turn",
+            "push ? left + 2'd1 : left",
+            "run ? left : push ? left + 2'd1 : left",
+        ),
+        (
+            "hides a failure",
+            "reply_error <= failed",
+            "reply_error <= 0",
+        ),
+    ];
+    let dir = TempDir::new("clocked-actors");
+    let check = |design: &str, capacity: usize, expect_equal: bool| {
+        let gold = GOLD.replace("CAP", &capacity.to_string());
+        std::fs::write(dir.0.join("gold.sv"), &gold).unwrap();
+        std::fs::write(dir.0.join("design.sv"), design).unwrap();
+        let script = format!(
+            "read_verilog -sv gold.sv; read_verilog -sv design.sv; hierarchy -check -top check; \
+             proc; flatten; opt; memory; opt; dffunmap; \
+             sat {} -prove-asserts -seq {STEPS} -show-inputs check",
+            if expect_equal { "-verify" } else { "-falsify" }
+        );
+        let (ok, stdout, stderr) = run("yosys", &["-Q", "-T", "-p", &script], &dir.0);
+        let wanted = if expect_equal { PROVED } else { REFUTED };
+        let found = stdout.lines().filter(|l| l.trim() == wanted).count();
+        assert!(
+            ok && found == 1,
+            "capacity {capacity}, expected equal={expect_equal}\n{design}\n{stdout}{stderr}"
+        );
+    };
+    let mut proofs = 0;
+    for capacity in 1..=3 {
+        let source = SOURCE.replace("CAP", &capacity.to_string());
+        let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
+        let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
+        for design in [&ours, &circt] {
+            check(design, capacity, true);
+            proofs += 1;
+        }
+        if capacity == 2 {
+            for (what, from, to) in MUTANTS {
+                let wrong = ours.replace(from, to);
+                assert_ne!(ours, wrong, "{what}");
+                check(&wrong, capacity, false);
+            }
+        }
+    }
+    println!(
+        "CLOCKED_ACTOR_PASS: {proofs} proofs of {STEPS} cycles; {} mutants refuted",
+        MUTANTS.len()
+    );
 }
