@@ -142,7 +142,8 @@ fn ports(sv: &str, module: &str) -> Vec<(bool, usize, String)> {
     header
         .lines()
         .map(|line| {
-            let words: Vec<&str> = line.trim().trim_end_matches(',').split(' ').collect();
+            let line = line.trim().trim_end_matches(',').replace(" signed ", " ");
+            let words: Vec<&str> = line.split(' ').collect();
             let width = match words[..] {
                 [_, "logic", _] => 1,
                 [_, "logic", range, _] => {
@@ -198,9 +199,11 @@ fn cells(netlist: &Path, module: &str) -> BTreeMap<String, usize> {
         .unwrap()
         .values()
     {
-        *counts
-            .entry(cell["type"].as_str().unwrap().to_string())
-            .or_insert(0) += 1;
+        let kind = cell["type"].as_str().unwrap();
+        // A note about the source for debuggers, not hardware.
+        if kind != "$scopeinfo" {
+            *counts.entry(kind.to_string()).or_insert(0) += 1;
+        }
     }
     // Anything else would be a latch, a memory or an unresolved module.
     for kind in counts.keys() {
