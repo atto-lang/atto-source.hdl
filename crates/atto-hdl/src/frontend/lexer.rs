@@ -26,7 +26,7 @@ const SINGLE_PUNCT: &str = "()+-,;.:{}[]~&|^?";
 const BULLET: char = '\u{2022}';
 
 /// Operators of the `int` profile. The scalar profile rejects all of them.
-const INT_OPERATORS: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "<", ">", "!"];
+const INT_OPERATORS: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "<", ">", "!", "="];
 
 fn is_admitted_token(v: &str) -> bool {
     let mut cs = v.chars();

@@ -151,6 +151,51 @@ impl Body<'_> {
                 let (a, fa) = self.value(e);
                 (self.not(&a), fa)
             }
+            Expr::If { cond, yes, no } => {
+                let (c, fc) = self.value(cond);
+                let (y, fy) = self.value(yes);
+                let (n, fnn) = self.value(no);
+                let ty = spell(yes.ty());
+                let v = self.op(format!("comb.mux {}, {}, {} : {}", c, y, n, ty));
+                // Only the selected arm can fault.
+                let arm = (fy.is_some() || fnn.is_some()).then(|| {
+                    let fy = fy.unwrap_or_else(|| self.constant(Value::Bool(false)));
+                    let fnn = fnn.unwrap_or_else(|| self.constant(Value::Bool(false)));
+                    self.op(format!("comb.mux {}, {}, {} : i1", c, fy, fnn))
+                });
+                (v, self.either(fc, arm))
+            }
+            Expr::Call {
+                function,
+                args,
+                ty,
+                faults,
+            } => {
+                let mut fault = None;
+                let mut operands = Vec::new();
+                for (name, arg) in args {
+                    let (v, f) = self.value(arg);
+                    fault = self.either(fault, f);
+                    operands.push(format!("in_{}: {}: {}", name, v, spell(arg.ty())));
+                }
+                let n = self.next;
+                self.next += 1;
+                let (names, ports) = if *faults {
+                    (format!("%{n}, %e{n}"), ", out_fault: i1")
+                } else {
+                    (format!("%{n}"), "")
+                };
+                let _ = writeln!(
+                    self.out,
+                    "  {names} = hw.instance \"u_{n}\" @ores_{function}({}) -> (out_result: {}{ports})",
+                    operands.join(", "),
+                    spell(*ty),
+                );
+                if *faults {
+                    fault = self.either(fault, Some(format!("%e{n}")));
+                }
+                (format!("%{n}"), fault)
+            }
         }
     }
 }

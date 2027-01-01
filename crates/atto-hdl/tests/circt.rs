@@ -269,12 +269,54 @@ fn int_profile_operators_are_proved_for_all_inputs() {
         ),
         ("bool", "a + 1 > b && c", "in_c & gt1", Some("inc_f")),
         ("bool", "!(a + 1 > b)", "~gt1", Some("inc_f")),
+        ("bool", "c ^^ d && c", "c_only", None),
+        (
+            "int",
+            "c ? a + b : a - b",
+            "in_c ? add : sub",
+            Some("in_c ? add_f : sub_f"),
+        ),
+        (
+            "int",
+            "if a < b then a elif c then b else 0 fi",
+            "lt ? in_a : in_c ? in_b : 64'd0",
+            None,
+        ),
+        ("int", "inc(a)", "inc", Some("inc_f")),
+        (
+            "int",
+            "c ? inc(a) : b",
+            "in_c ? inc : in_b",
+            Some("in_c & inc_f"),
+        ),
+        ("int", "first(b, inc(a))", "in_b", Some("inc_f")),
+        (
+            "bool",
+            "c && inc(a) > b",
+            "in_c & gt1",
+            Some("in_c & inc_f"),
+        ),
+        (
+            "int",
+            "clamp(a, hi: b, lo = 0)",
+            "in_a[63] ? 64'd0 : (lt | eq) ? in_a : in_b",
+            None,
+        ),
     ];
+    // Unused by most cases, and present in all of them.
+    let helpers = "
+        fnc inc(int x): int { return x + 1; }
+        fnc first(int x, int y): int { return x; }
+        fnc clamp(int x, int lo, int hi): int {
+          if x < lo do return lo; fi
+          return if x > hi then hi else x fi;
+        }";
     let dir = TempDir::new("int-operators");
     let ports = "input [63:0] in_a, input [63:0] in_b, input in_c, input in_d";
-    let mut proofs = 0;
+    let (mut proofs, mut refuted) = (0, 0);
     for (ty, expr, value, fault) in cases {
-        let source = format!("fnc f(int a, int b, bool c, bool d): {ty} {{ return {expr}; }}");
+        let source =
+            format!("{helpers} fnc f(int a, int b, bool c, bool d): {ty} {{ return {expr}; }}");
         let range = if ty == "int" { "[63:0] " } else { "" };
         let (fault_port, fault_body) = match fault {
             Some(f) => (", output out_fault", format!("assign out_fault = {f};")),
@@ -294,17 +336,22 @@ fn int_profile_operators_are_proved_for_all_inputs() {
             check_against_gold(&gold, design, "f", true, &dir.0);
             proofs += 1;
         }
-        // Negative controls: a missing overflow check and a lost short circuit.
+        // Negative controls: a missing overflow check, a lost short circuit, a
+        // fault from an unselected arm and a misconnected argument.
         let mutation = match expr {
             "a + b" => Some(("t_0[64] ^ t_0[63]", "1'b0")),
             "c && a + 1 > b" => Some(("(in_c & (t_0", "(1'b1 & (t_0")),
+            "c ? inc(a) : b" => Some(("(in_c ? e_", "(1'b1 ? e_")),
+            "clamp(a, hi: b, lo = 0)" => Some((".in_hi(in_b)", ".in_hi(in_a)")),
             _ => None,
         };
         if let Some((from, to)) = mutation {
+            refuted += 1;
             let wrong = ours.replace(from, to);
             assert_ne!(ours, wrong, "{ours}");
             check_against_gold(&gold, &wrong, "f", false, &dir.0);
         }
     }
-    println!("INT_PROFILE_PASS: {proofs} proofs; 2 mutants refuted");
+    assert_eq!(refuted, 4);
+    println!("INT_PROFILE_PASS: {proofs} proofs; {refuted} mutants refuted");
 }

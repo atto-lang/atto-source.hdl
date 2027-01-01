@@ -114,5 +114,43 @@ fn lower(e: &Expr, wires: &mut String, next: &mut usize) -> (String, Option<Stri
             let (a, fa) = lower(e, wires, next);
             (format!("(!{})", a), fa)
         }
+        Expr::If { cond, yes, no } => {
+            let (c, fc) = lower(cond, wires, next);
+            let (y, fy) = lower(yes, wires, next);
+            let (n, fnn) = lower(no, wires, next);
+            // Only the selected arm can fault.
+            let arm = (fy.is_some() || fnn.is_some()).then(|| {
+                let or_zero = |f: Option<String>| f.unwrap_or_else(|| "1'b0".into());
+                format!("({} ? {} : {})", c, or_zero(fy), or_zero(fnn))
+            });
+            (format!("({} ? {} : {})", c, y, n), either(fc, arm))
+        }
+        Expr::Call {
+            function,
+            args,
+            ty,
+            faults,
+        } => {
+            let mut fault = None;
+            let mut ports = Vec::new();
+            for (name, arg) in args {
+                let (v, f) = lower(arg, wires, next);
+                fault = either(fault, f);
+                ports.push(format!(".in_{}({})", name, v));
+            }
+            let n = *next;
+            *next += 1;
+            ports.push(format!(".out_result(r_{n})"));
+            let ty = logic(*ty).replace("logic", "wire");
+            let _ = writeln!(wires, "    {ty} r_{n};");
+            if *faults {
+                let _ = writeln!(wires, "    wire e_{n};");
+                ports.push(format!(".out_fault(e_{n})"));
+                fault = either(fault, Some(format!("e_{n}")));
+            }
+            let ports = ports.join(", ");
+            let _ = writeln!(wires, "    ores_{function} u_{n}({ports});");
+            (format!("r_{n}"), fault)
+        }
     }
 }

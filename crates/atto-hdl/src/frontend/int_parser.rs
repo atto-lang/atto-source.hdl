@@ -1,5 +1,5 @@
 //! Parser for the `int` profile: one or more functions over `int` and `bool`,
-//! each with a single returned expression. The JavaScript reference has no
+//! each returning on every path. The JavaScript reference has no
 //! such profile, so nothing here affects parity.
 
 use super::lexer::{Token, EOF};
@@ -16,6 +16,15 @@ const KEYWORDS: &[&str] = &[
     "false",
     "and",
     "or",
+    "xor",
+    "if",
+    "ifnot",
+    "unless",
+    "then",
+    "elif",
+    "else",
+    "fi",
+    "do",
     "int",
     "i64",
     "int64",
@@ -28,20 +37,42 @@ const KEYWORDS: &[&str] = &[
     "namespace",
 ];
 
+/// Bounds on the hardware that calls can multiply into.
+const MAX_CALL_DEPTH: usize = 64;
+const MAX_INSTANCES: usize = 4096;
+
+/// A declared header. Bodies are parsed once every header is known, so
+/// functions may be called before they are declared.
+struct Signature {
+    name: String,
+    params: Vec<Param>,
+    returns: Ty,
+    /// First token after the opening brace.
+    body: usize,
+}
+
 struct Parser<'a> {
     ts: &'a [Token],
     i: usize,
-    params: Vec<Param>,
+    signatures: &'a [Signature],
+    params: &'a [Param],
     nodes: usize,
 }
 
+impl<'a> Parser<'a> {
+    fn at(ts: &'a [Token], i: usize) -> Self {
+        Parser {
+            ts,
+            i,
+            signatures: &[],
+            params: &[],
+            nodes: 0,
+        }
+    }
+}
+
 pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
-    let mut p = Parser {
-        ts,
-        i: 0,
-        params: Vec::new(),
-        nodes: 0,
-    };
+    let mut p = Parser::at(ts, 0);
     let has_namespace = p.is("use");
     if has_namespace {
         p.take();
@@ -49,7 +80,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
         p.ident()?;
         p.expect(";")?;
     }
-    let mut functions: Vec<Function> = Vec::new();
+    let mut signatures: Vec<Signature> = Vec::new();
     loop {
         if p.is("use") || p.is("namespace") {
             return fail(
@@ -62,16 +93,83 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                 "namespace header must occur once before all declarations",
             );
         }
-        if p.is(EOF) && !functions.is_empty() {
-            return Ok(Library { functions });
+        if p.is(EOF) && !signatures.is_empty() {
+            break;
         }
         let at = p.peek().at;
-        let f = p.function()?;
-        if functions.iter().any(|g| g.name == f.name) {
+        let f = p.signature()?;
+        if signatures.iter().any(|g| g.name == f.name) {
             return fail("HDL_DUPLICATE", at, format!("duplicate fnc {}", f.name));
         }
-        functions.push(f);
+        signatures.push(f);
+        p.skip_body()?;
     }
+    let mut functions = Vec::new();
+    for f in &signatures {
+        let mut p = Parser::at(ts, f.body);
+        (p.signatures, p.params) = (&signatures, &f.params);
+        let at = p.peek().at;
+        let body = p.block(0)?;
+        p.expect("}")?;
+        if body.ty() != f.returns {
+            let detail = format!("fnc {} returns {}", f.name, spell(f.returns));
+            return fail("HDL_RETURN_TYPE", at, detail);
+        }
+        if body.depth() > MAX_EXPR_DEPTH {
+            return fail("HDL_DEPTH", at, "constructed expression AST depth limit");
+        }
+        functions.push(Function {
+            name: f.name.clone(),
+            params: f.params.clone(),
+            body,
+        });
+    }
+    link(&mut functions, |k| ts[signatures[k].body].at)?;
+    Ok(Library { functions })
+}
+
+/// Reject recursion, bound the instance hierarchy, and record which calls can
+/// fault. Callees are finished before their callers.
+fn link(functions: &mut [Function], at: impl Fn(usize) -> usize) -> Result<(), Fail> {
+    let names: Vec<String> = functions.iter().map(|f| f.name.clone()).collect();
+    let index = |name: &str| names.iter().position(|n| n == name).expect("bound call");
+    let callees: Vec<Vec<usize>> = functions
+        .iter_mut()
+        .map(|f| {
+            let mut list = Vec::new();
+            f.body.for_each_call(&mut |name, _| list.push(index(name)));
+            list
+        })
+        .collect();
+    // (call depth, instances below) of each finished function.
+    let mut done: Vec<Option<(usize, usize)>> = vec![None; functions.len()];
+    for _ in 0..functions.len() {
+        let ready = (0..functions.len())
+            .find(|&k| done[k].is_none() && callees[k].iter().all(|&c| done[c].is_some()));
+        let Some(k) = ready else {
+            let k = done.iter().position(Option::is_none).expect("unfinished");
+            return fail(
+                "HDL_RECURSION",
+                at(k),
+                "recursive calls have no finite combinational hardware",
+            );
+        };
+        let below = callees[k]
+            .iter()
+            .map(|&c| done[c].expect("finished callee"));
+        let (depth, instances) = below.fold((0, 0), |(depth, total): (usize, usize), (d, n)| {
+            (depth.max(d + 1), total + n + 1)
+        });
+        if depth > MAX_CALL_DEPTH || instances > MAX_INSTANCES {
+            return fail("HDL_CALL_LIMIT", at(k), "too many nested call instances");
+        }
+        done[k] = Some((depth, instances));
+        let faults: Vec<bool> = functions.iter().map(|f| f.body.may_fault()).collect();
+        functions[k]
+            .body
+            .for_each_call(&mut |name, flag| *flag = faults[index(name)]);
+    }
+    Ok(())
 }
 
 impl<'a> Parser<'a> {
@@ -126,16 +224,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn function(&mut self) -> Result<Function, Fail> {
+    /// Everything up to and including the opening brace.
+    fn signature(&mut self) -> Result<Signature, Fail> {
         self.eat("pub");
         self.expect("fnc")?;
         let name = self.ident()?;
-        self.params.clear();
-        self.nodes = 0;
+        let mut params = Vec::new();
         self.expect("(")?;
         if !self.is(")") {
             loop {
-                self.param()?;
+                self.param(&mut params)?;
                 if !self.eat(",") {
                     break;
                 }
@@ -147,31 +245,158 @@ impl<'a> Parser<'a> {
         }
         let returns = self.ty()?;
         self.expect("{")?;
-        if !self.eat("^") {
-            self.expect("return")?;
-        }
-        let at = self.peek().at;
-        let body = self.expression(0)?;
-        self.expect(";")?;
-        self.expect("}")?;
-        if body.ty() != returns {
-            let detail = format!("fnc {} returns {}", name, spell(returns));
-            return fail("HDL_RETURN_TYPE", at, detail);
-        }
-        if body.depth() > MAX_EXPR_DEPTH {
-            return fail("HDL_DEPTH", at, "constructed expression AST depth limit");
-        }
-        Ok(Function {
+        Ok(Signature {
             name,
-            params: std::mem::take(&mut self.params),
-            body,
+            params,
+            returns,
+            body: self.i,
         })
     }
 
-    /// `int value` or `value: int`.
-    fn param(&mut self) -> Result<(), Fail> {
+    fn skip_body(&mut self) -> Result<(), Fail> {
+        let mut depth = 1;
+        while depth > 0 {
+            if self.is(EOF) {
+                return self.expect("}");
+            }
+            match self.take().value.as_str() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Statements that return on every path: early returns inside
+    /// conditionals, then a final return. Desugars to one expression.
+    fn block(&mut self, d: usize) -> Result<Expr, Fail> {
+        let t = self.peek();
+        if d >= MAX_EXPR_DEPTH {
+            return fail("HDL_DEPTH", t.at, "statement nesting limit");
+        }
+        let prefixed = self.eat("do");
+        if !prefixed && !self.is_conditional() {
+            if !self.eat("^") {
+                self.expect("return")?;
+            }
+            let e = self.expression(d)?;
+            self.expect(";")?;
+            return Ok(e);
+        }
+        // `do if c then .. fi`, `if c do .. fi` or `if c { .. } else { .. }`.
+        let mut arms = Vec::new();
+        let cond = self.head(d)?;
+        if !prefixed && self.eat("{") {
+            arms.push((t.at, cond, self.block(d + 1)?));
+            self.expect("}")?;
+            let last = if self.eat("else") {
+                self.expect("{")?;
+                let e = self.block(d + 1)?;
+                self.expect("}")?;
+                e
+            } else {
+                self.block(d + 1)?
+            };
+            return self.choose(arms, last);
+        }
+        let open = |p: &mut Self| {
+            if prefixed {
+                return p.expect("then");
+            }
+            p.eat(";");
+            p.expect("do")
+        };
+        open(self)?;
+        arms.push((t.at, cond, self.block(d + 1)?));
+        while self.is("elif") {
+            let at = self.take().at;
+            let cond = self.expression(d + 1)?;
+            open(self)?;
+            arms.push((at, cond, self.block(d + 1)?));
+        }
+        let has_else = self.eat("else");
+        let last = if has_else {
+            // `else do if` is a nested prefixed conditional, not `else do`.
+            let nested = self.ts.get(self.i + 1).is_some_and(|t| is_head(&t.value));
+            if !prefixed && !nested {
+                self.eat("do");
+            }
+            let e = self.block(d + 1)?;
+            self.expect("fi")?;
+            e
+        } else {
+            self.expect("fi")?;
+            self.block(d + 1)?
+        };
+        self.choose(arms, last)
+    }
+
+    fn is_conditional(&self) -> bool {
+        is_head(&self.peek().value)
+    }
+
+    /// `if c`, or `ifnot c`/`unless c`, which negate `c` as a whole.
+    fn head(&mut self, d: usize) -> Result<Expr, Fail> {
+        let t = self.take();
+        if !is_head(&t.value) {
+            let detail = format!("expected if, got {}", t.value);
+            return fail("HDL_SYNTAX", t.at, detail);
+        }
+        let cond = self.expression(d + 1)?;
+        if t.value == "if" {
+            return Ok(cond);
+        }
+        self.require(&cond, Ty::Bool, t.at)?;
+        self.count_node(t.at)?;
+        Ok(Expr::Not(Box::new(cond)))
+    }
+
+    /// Fold `(position, condition, value)` arms into nested conditionals.
+    fn choose(&mut self, arms: Vec<(usize, Expr, Expr)>, last: Expr) -> Result<Expr, Fail> {
+        let mut no = last;
+        for (at, cond, yes) in arms.into_iter().rev() {
+            self.require(&cond, Ty::Bool, at)?;
+            self.require(&yes, no.ty(), at)?;
+            self.count_node(at)?;
+            no = Expr::If {
+                cond: Box::new(cond),
+                yes: Box::new(yes),
+                no: Box::new(no),
+            };
+        }
+        Ok(no)
+    }
+
+    /// `if c then a elif d then b else e fi`; an arm may end in `;`.
+    fn value_conditional(&mut self, d: usize) -> Result<Expr, Fail> {
         let at = self.peek().at;
-        if self.params.len() >= MAX_PARAMS {
+        let mut arms = Vec::new();
+        let cond = self.head(d)?;
+        self.expect("then")?;
+        arms.push((at, cond, self.arm(d)?));
+        while self.is("elif") {
+            let at = self.take().at;
+            let cond = self.expression(d + 1)?;
+            self.expect("then")?;
+            arms.push((at, cond, self.arm(d)?));
+        }
+        self.expect("else")?;
+        let last = self.arm(d)?;
+        self.expect("fi")?;
+        self.choose(arms, last)
+    }
+
+    fn arm(&mut self, d: usize) -> Result<Expr, Fail> {
+        let e = self.expression(d + 1)?;
+        self.eat(";");
+        Ok(e)
+    }
+
+    /// `int value` or `value: int`.
+    fn param(&mut self, params: &mut Vec<Param>) -> Result<(), Fail> {
+        let at = self.peek().at;
+        if params.len() >= MAX_PARAMS {
             return fail("HDL_PARAMS_LIMIT", at, "at most 16 inputs");
         }
         let name_first = self.ts.get(self.i + 1).is_some_and(|t| t.value == ":");
@@ -183,19 +408,49 @@ impl<'a> Parser<'a> {
             let ty = self.ty()?;
             (self.ident()?, ty)
         };
-        if self.params.iter().any(|p| p.name == name) {
+        if params.iter().any(|p| p.name == name) {
             let detail = format!("duplicate parameter {}", name);
             return fail("HDL_DUPLICATE", at, detail);
         }
-        self.params.push(Param { name, ty });
+        params.push(Param { name, ty });
         Ok(())
     }
 
-    // Precedence, loosest to tightest: `||`, `&&`, comparison, `+ -`, unary.
+    // Precedence, loosest to tightest: `? :`, `||`, `&&`, `^^`, comparison,
+    // `+ -`, unary.
     fn expression(&mut self, d: usize) -> Result<Expr, Fail> {
-        self.logic(d, LogicOp::Or, &["||", "or"], |p, d| {
-            p.logic(d, LogicOp::And, &["&&", "and"], Self::comparison)
-        })
+        let cond = self.logic(d, LogicOp::Or, &["||", "or"], |p, d| {
+            p.logic(d, LogicOp::And, &["&&", "and"], Self::exclusive)
+        })?;
+        let at = self.peek().at;
+        if !self.eat("?") {
+            return Ok(cond);
+        }
+        if d >= MAX_EXPR_DEPTH {
+            return fail("HDL_DEPTH", at, "expression nesting limit");
+        }
+        let yes = self.expression(d + 1)?;
+        self.expect(":")?;
+        let no = self.expression(d + 1)?;
+        self.choose(vec![(at, cond, yes)], no)
+    }
+
+    /// Boolean `^^`/`xor` is inequality, and always evaluates both sides.
+    fn exclusive(&mut self, d: usize) -> Result<Expr, Fail> {
+        let mut a = self.comparison(d)?;
+        while self.is("^^") || self.is("xor") {
+            let at = self.take().at;
+            let b = self.comparison(d)?;
+            self.require(&a, Ty::Bool, at)?;
+            self.require(&b, Ty::Bool, at)?;
+            self.count_node(at)?;
+            a = Expr::Compare {
+                op: CmpOp::Ne,
+                lhs: Box::new(a),
+                rhs: Box::new(b),
+            };
+        }
+        Ok(a)
     }
 
     fn logic(
@@ -305,6 +560,9 @@ impl<'a> Parser<'a> {
         if self.peek().value.starts_with(|c: char| c.is_ascii_digit()) {
             return self.literal(false);
         }
+        if self.is_conditional() {
+            return self.value_conditional(d);
+        }
         let t = self.take();
         self.count_node(t.at)?;
         match t.value.as_str() {
@@ -317,12 +575,19 @@ impl<'a> Parser<'a> {
             "false" => return Ok(Expr::Const(Value::Bool(false))),
             _ => {}
         }
-        if is_ident(&t.value) && (self.is("(") || self.is(".")) {
+        if !is_ident(&t.value) || KEYWORDS.contains(&t.value.as_str()) {
+            let detail = format!("expected expression, got {}", t.value);
+            return fail("HDL_SYNTAX", t.at, detail);
+        }
+        if self.is(".") {
             return fail(
                 "HDL_CALL_UNSUPPORTED",
                 t.at,
-                "calls between functions have no RTL lowering yet",
+                "only functions in the same file can be called, by plain name",
             );
+        }
+        if self.is("(") {
+            return self.call(t, d);
         }
         match self.params.iter().find(|p| p.name == t.value) {
             Some(p) => Ok(Expr::Input {
@@ -333,6 +598,58 @@ impl<'a> Parser<'a> {
                 let detail = format!("undeclared or unsupported expression {}", t.value);
                 fail("HDL_UNBOUND", t.at, detail)
             }
+        }
+    }
+
+    /// `f(1, b: 2, c = 3)`: a positional prefix, then labels in any order.
+    fn call(&mut self, name: &'a Token, d: usize) -> Result<Expr, Fail> {
+        let shadowed = self.params.iter().any(|p| p.name == name.value);
+        let signatures = self.signatures;
+        let callee = signatures.iter().find(|f| f.name == name.value);
+        let Some(callee) = callee.filter(|_| !shadowed) else {
+            let detail = format!("undeclared function {}", name.value);
+            return fail("HDL_UNBOUND", name.at, detail);
+        };
+        let mut slots: Vec<Option<Expr>> = vec![None; callee.params.len()];
+        let mut labelled = false;
+        let mut next = 0;
+        self.expect("(")?;
+        while !self.is(")") {
+            let t = self.peek();
+            let after = self.ts.get(self.i + 1).map(|t| t.value.as_str());
+            let slot = if is_ident(&t.value) && matches!(after, Some(":" | "=")) {
+                labelled = true;
+                self.take();
+                self.take();
+                callee.params.iter().position(|p| p.name == t.value)
+            } else if labelled {
+                let detail = "positional argument after a labelled one";
+                return fail("HDL_ARGUMENTS", t.at, detail);
+            } else {
+                next += 1;
+                Some(next - 1).filter(|&k| k < slots.len())
+            };
+            let Some(slot) = slot.filter(|&k| slots[k].is_none()) else {
+                let detail = "unknown, repeated or extra argument";
+                return fail("HDL_ARGUMENTS", t.at, detail);
+            };
+            let e = self.expression(d + 1)?;
+            self.require(&e, callee.params[slot].ty, t.at)?;
+            slots[slot] = Some(e);
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        let names = callee.params.iter().map(|p| p.name.clone());
+        match slots.into_iter().collect::<Option<Vec<Expr>>>() {
+            Some(args) => Ok(Expr::Call {
+                function: callee.name.clone(),
+                args: names.zip(args).collect(),
+                ty: callee.returns,
+                faults: false, // set by `link`
+            }),
+            None => fail("HDL_ARGUMENTS", name.at, "missing argument"),
         }
     }
 
@@ -371,4 +688,8 @@ fn spell(ty: Ty) -> &'static str {
         Ty::Int => "int",
         Ty::Bool => "bool",
     }
+}
+
+fn is_head(v: &str) -> bool {
+    matches!(v, "if" | "ifnot" | "unless")
 }

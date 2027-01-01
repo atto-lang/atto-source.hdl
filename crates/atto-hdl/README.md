@@ -45,9 +45,19 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 * `&&`/`and` and `||`/`or` short-circuit: a fault on the right counts only if
   the right side is reached.
 * `==` and `!=` compare two values of the same type; `<`, `<=`, `>` and `>=`
-  compare `int`. There is no truthiness and comparisons do not chain.
-* Not supported yet: calls between functions, conditionals, local variables,
-  multiplication and division, and clocked state.
+  compare `int`. There is no truthiness and comparisons do not chain. `^^` and
+  `xor` are boolean exclusive or, and bind tighter than `&&`.
+* Conditional values are `if c then a elif d then b else e fi` (also `ifnot`
+  and `unless`) and `c ? a : b`. Early returns may be written `if c do return
+  a; fi`, `do if c then return a; fi` or `if c { return a; }`. Every path must
+  return. Only the selected arm can fault.
+* A function may call others in the same file, before or after they are
+  declared, with positional and then labelled arguments (`x: 1` or `x = 1`).
+  Each call is one module instance. All arguments are evaluated, so a fault in
+  an argument counts even if the callee ignores it. Recursion is an error, and
+  a hierarchy is limited to 64 levels and 4,096 instances.
+* Not supported yet: local variables, imports, multiplication and division,
+  and clocked state.
 
 ## Evidence
 

@@ -26,14 +26,17 @@ fn code(source: &str) -> &'static str {
 }
 
 fn eval(source: &str, args: &[Value]) -> Result<Value, EvalError> {
-    parse_int(source).expect(source).functions()[0].evaluate(args)
+    parse_int(source)
+        .expect(source)
+        .evaluate("f", args)
+        .unwrap()
 }
 
 #[test]
 fn core_types_matches_exact_integer_ranges() {
     let library = parse_int(CORE_TYPES).unwrap();
     assert_eq!(library.functions().len(), 13);
-    let call = |name: &str, args: &[Value]| library.function(name).unwrap().evaluate(args);
+    let call = |name: &str, args: &[Value]| library.evaluate(name, args).unwrap();
     for (name, value) in [
         ("int_value_bits", 64),
         ("bool_value_bits", 1),
@@ -194,10 +197,7 @@ fn unsupported_or_ill_typed_source_is_rejected() {
             "fnc f(): int { return -(-9223372036854775808); }",
         ),
         ("HDL_UNBOUND", "fnc f(): int { return a; }"),
-        (
-            "HDL_CALL_UNSUPPORTED",
-            "fnc g(): int { return 1; } fnc f(): int { return g(); }",
-        ),
+        ("HDL_CALL_UNSUPPORTED", "fnc f(): int { return types.g(); }"),
         ("HDL_RESERVED", "fnc module(): int { return 1; }"),
         ("HDL_IDENT", "fnc f(int true): int { return 1; }"),
         ("HDL_TOKEN", "fnc f(int a): int { return a * 2; }"),
@@ -257,4 +257,145 @@ fn profiles_do_not_overlap() {
     assert_eq!(code(scalar), "HDL_TYPE");
     let error = compile(CORE_TYPES, Emit::SystemVerilog).unwrap_err();
     assert_eq!(error.code, "HDL_TOKEN");
+}
+
+#[test]
+fn conditional_forms_mean_the_same_thing() {
+    let forms = [
+        "return a > 9 ? 1 : a > 5 ? 2 : 3;",
+        "return if a > 9 then 1 elif a > 5 then 2 else 3 fi;",
+        "return if a > 9 then 1; elif a > 5 then 2; else 3; fi;",
+        "^ unless a > 9 then if a > 5 then 2 else 3 fi else 1 fi;",
+        "if a > 9 do return 1; elif a > 5 do return 2; else return 3; fi",
+        "if a > 9 do return 1; elif a > 5 do return 2; else do return 3; fi",
+        "if a > 9; do return 1; fi if a > 5; do return 2; fi return 3;",
+        "do if a > 9 then ^ 1; elif a > 5 then ^ 2; else ^ 3; fi",
+        "if a > 9 do return 1; else do if a > 5 then return 2; fi return 3; fi",
+        "if a > 9 { return 1; } else { if a > 5 { return 2; } return 3; }",
+        "if a > 9 { return 1; } ifnot a > 5 { return 3; } return 2;",
+    ];
+    for form in forms {
+        let source = format!("fnc f(int a): int {{ {form} }}");
+        for (a, expected) in [(10, 1), (9, 2), (6, 2), (5, 3), (-1, 3)] {
+            let got = eval(&source, &[Value::Int(a)]);
+            assert_eq!(got, Ok(Value::Int(expected)), "{form} at {a}");
+        }
+    }
+}
+
+#[test]
+fn only_the_selected_arm_can_fault() {
+    let max = Value::Int(i64::MAX);
+    for source in [
+        "return c ? a + 1 : 0;",
+        "return if c then a + 1 else 0 fi;",
+        "if c do return a + 1; fi return 0;",
+    ] {
+        let source = format!("fnc f(int a, bool c): int {{ {source} }}");
+        let taken = eval(&source, &[max, Value::Bool(true)]);
+        assert_eq!(taken, Err(EvalError::Fault), "{source}");
+        let skipped = eval(&source, &[max, Value::Bool(false)]);
+        assert_eq!(skipped, Ok(Value::Int(0)), "{source}");
+    }
+}
+
+#[test]
+fn calls_bind_arguments_and_propagate_faults() {
+    const HELPERS: &str = "
+        fnc sub(int x, int y): int { return x - y; }
+        fnc first(int x, int y): int { return x; }
+        fnc seven(): int { return 7; }";
+    for (expr, expected) in [
+        ("sub(9, 2)", Ok(7)),
+        ("sub(9, y: 2)", Ok(7)),
+        ("sub(y: 2, x = 9)", Ok(7)),
+        ("sub(sub(9, 1), seven())", Ok(1)),
+        ("sub(c ? 3 : 4, y = 1)", Ok(2)),
+        // Arguments are evaluated even when the callee ignores them.
+        ("first(1, a + 1)", Err(EvalError::Fault)),
+        ("c ? 1 : sub(a, -1)", Ok(1)),
+        ("c ? sub(a, -1) : 1", Err(EvalError::Fault)),
+    ] {
+        // Callees may be declared after their callers.
+        let f = format!("fnc f(int a, bool c): int {{ return {expr}; }}");
+        for source in [format!("{HELPERS}{f}"), format!("{f}{HELPERS}")] {
+            let args = [Value::Int(i64::MAX), Value::Bool(true)];
+            assert_eq!(eval(&source, &args), expected.map(Value::Int), "{expr}");
+        }
+    }
+}
+
+#[test]
+fn a_call_has_a_fault_port_only_if_its_callee_can_fault() {
+    let source = "fnc top(int a): int { return mid(a); }
+        fnc mid(int a): int { return low(a); }
+        fnc low(int a): int { return a + 1; }
+        fnc safe(int a): bool { return is_neg(a); }
+        fnc is_neg(int a): bool { return a < 0; }";
+    let sv = compile_int(source, Emit::SystemVerilog).unwrap();
+    assert_eq!(sv.matches("    output logic out_fault").count(), 3);
+    assert_eq!(sv.matches(".out_fault(").count(), 2);
+    let mlir = compile_int(source, Emit::Mlir).unwrap();
+    assert_eq!(mlir.matches("out out_fault : i1").count(), 3);
+    assert_eq!(mlir.matches("out_fault: i1)").count(), 2);
+}
+
+#[test]
+fn ill_formed_conditionals_and_calls_are_rejected() {
+    let g = "fnc g(int x, bool y): int { return x; }";
+    for (expected, body) in [
+        ("HDL_MISMATCH", "return if a then 1 else 2 fi;"),
+        (
+            "HDL_MISMATCH",
+            "return if true then 1 elif a then 2 else 3 fi;",
+        ),
+        ("HDL_MISMATCH", "return ifnot a then 1 else 2 fi;"),
+        ("HDL_MISMATCH", "return a > 0 ? 1 : false;"),
+        ("HDL_MISMATCH", "if a > 0 do return true; fi return 1;"),
+        ("HDL_MISMATCH", "return true ^^ a;"),
+        ("HDL_SYNTAX", "return if a > 0 then 1 fi;"),
+        ("HDL_SYNTAX", "return if a > 0 then return 1; else 2 fi;"),
+        ("HDL_SYNTAX", "if a > 0 then return 1; fi return 2;"),
+        ("HDL_SYNTAX", "if a > 0 do return 1; fi"),
+        (
+            "HDL_SYNTAX",
+            "if a > 0 do return 1; else return 2; fi return 3;",
+        ),
+        ("HDL_SYNTAX", "if a > 0 { return 1; } fi return 3;"),
+        ("HDL_ARGUMENTS", "return g(1);"),
+        ("HDL_ARGUMENTS", "return g(1, true, 2);"),
+        ("HDL_ARGUMENTS", "return g(1, x: 2);"),
+        ("HDL_ARGUMENTS", "return g(y: true, 1);"),
+        ("HDL_ARGUMENTS", "return g(1, z: true);"),
+        ("HDL_MISMATCH", "return g(true, 1);"),
+        ("HDL_MISMATCH", "return g(y: 1, x: 1);"),
+        ("HDL_UNBOUND", "return h(1);"),
+        ("HDL_UNBOUND", "return a(1);"),
+        ("HDL_RECURSION", "return f(a);"),
+    ] {
+        let source = format!("{g} fnc f(int a): int {{ {body} }}");
+        assert_eq!(code(&source), expected, "{body}");
+    }
+    let mutual = "fnc f(int a): int { return g(a); } fnc g(int a): int { return f(a); }";
+    assert_eq!(code(mutual), "HDL_RECURSION");
+}
+
+#[test]
+fn call_hierarchies_are_bounded() {
+    let chain = |n: usize, body: &dyn Fn(usize) -> String| {
+        let mut source = String::from("fnc f0(int a): int { return a; }");
+        for k in 1..n {
+            source += &format!("fnc f{k}(int a): int {{ return {}; }}", body(k - 1));
+        }
+        source
+    };
+    let line = |k: usize| format!("f{k}(a)");
+    let twice = |k: usize| format!("f{k}(f{k}(a))");
+    parse_int(&chain(60, &line)).unwrap();
+    assert_eq!(code(&chain(70, &line)), "HDL_CALL_LIMIT");
+    parse_int(&chain(12, &twice)).unwrap();
+    assert_eq!(code(&chain(40, &twice)), "HDL_CALL_LIMIT");
+    let nested = "if a > 0 do ".repeat(300);
+    let source = format!("fnc f(int a): int {{ {nested} return 1; }}");
+    assert_eq!(code(&source), "HDL_DEPTH");
 }
