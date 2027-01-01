@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "104bb12814bdcf9a5f237b5154a3c33e41700a96",
-    "tree": "bebb8b52202ae6f4a9f47ff61408eb0713688660"
+    "commit": "bfb40d8f4447bff8c635a0e767f08365ca557e4e",
+    "tree": "db6e5c03489d60a934d08ea52f8d0df56562a6f2"
   },
   "units": [
     {
@@ -14,8 +14,8 @@
     {
       "source": "stdlib/alloc/box.atto",
       "output": "stdlib/alloc/box.atto",
-      "source_sha256": "2cf3f9a2e9c611c533d2993af3e59f475c5a0cca105dd8a732a4e90c53a70d5b",
-      "output_sha256": "2cf3f9a2e9c611c533d2993af3e59f475c5a0cca105dd8a732a4e90c53a70d5b"
+      "source_sha256": "30d87fdb3588e3e4d5c1927ddea93ea6c7de4f041ab6056a046151f1cbbfe3d1",
+      "output_sha256": "30d87fdb3588e3e4d5c1927ddea93ea6c7de4f041ab6056a046151f1cbbfe3d1"
     },
     {
       "source": "stdlib/alloc/net/udp_stream_budget.atto",
@@ -128,8 +128,8 @@
     {
       "source": "stdlib/core/perf_policy.atto",
       "output": "core/perf_policy.atto",
-      "source_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a",
-      "output_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a"
+      "source_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee",
+      "output_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee"
     },
     {
       "source": "stdlib/core/policy/mem.atto",
@@ -218,8 +218,8 @@
     {
       "source": "stdlib/std/time.atto",
       "output": "stdlib/std/time.atto",
-      "source_sha256": "9b57cd888a911e450cbc8370171b64740ba7dd6ba09a00fca4c2fb9357c6573e",
-      "output_sha256": "9b57cd888a911e450cbc8370171b64740ba7dd6ba09a00fca4c2fb9357c6573e"
+      "source_sha256": "c4bea9fd89da8b50d3e4d691120ccb54522f0295e397f8f10c4ca37178e59a15",
+      "output_sha256": "c4bea9fd89da8b50d3e4d691120ccb54522f0295e397f8f10c4ca37178e59a15"
     }
   ]
 }

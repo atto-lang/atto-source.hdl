@@ -11,7 +11,8 @@ define module perf_policy as
   // True for every every_n-th key, starting with key 0.
   pub fnc perf_should_sample(int sample_key, int every_n): bool {
     if sample_key < 0 || every_n < 1 || every_n > 65536 do return false; fi
-    return Integer.rem(sample_key, every_n) == 0;
+    // Strict ahead-of-time modes accept a divisor only when it is positive by itself.
+    return Integer.rem(sample_key, every_n > 0 ? every_n : 1) == 0;
   }
 
   // 0 when the start is missing or later than the end.
