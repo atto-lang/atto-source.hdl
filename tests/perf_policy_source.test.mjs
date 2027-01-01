@@ -5,7 +5,7 @@ const source=readFileSync(new URL('../core/perf_policy.atto',import.meta.url),'u
 const code=source.replace(/\/\/[^\n]*/g,'');
 const body=(start,end)=>code.split('pub fnc '+start)[1]?.split('pub fnc '+end)[0]??'';
 test('five public pure Atto core policies are independently compiled candidates',()=>{
- assert.match(code,/define module core as/);
+ assert.match(code,/define module perf_policy as/);
  for(const name of ['perf_valid_probe','perf_should_sample','perf_duration_ns','perf_can_record','perf_next_dropped'])
   assert.match(code,new RegExp('pub fnc '+name+'\\('));
 });
@@ -15,8 +15,8 @@ test('no runtime capability, allocation or clock effect is present',()=>{
 test('sampling rejects zero divisors then performs overflow-safe integer math',()=>{
  const sample=body('perf_should_sample','perf_duration_ns');
  assert.match(sample,/every_n < 1 \|\| every_n > 65536/);
- assert.ok(sample.indexOf('every_n < 1')<sample.indexOf('sample_key / every_n'));
- assert.match(sample,/\(sample_key \/ every_n\) \* every_n == sample_key/);
+ assert.ok(sample.indexOf('every_n < 1')<sample.indexOf('Integer.rem'));
+ assert.match(sample,/Integer\.rem\(sample_key, every_n\) == 0/);
  assert.doesNotMatch(sample,/%/);
 });
 test('full/disabled buffers never record and count saturates',()=>{
@@ -35,11 +35,11 @@ test('elapsed monotonic rollback clamps to zero and cannot overflow',()=>{
 });
 
 test('bounded perf policies match independent integer boundary oracle (source model only)',()=>{
- const js=code.replace(/^\s*define module core as\s*$/m,'').replace(/^\s*end\s*$/m,'')
+ const js=code.replace(/^\s*define module perf_policy as\s*$/m,'').replace(/^\s*end\s*$/m,'')
    .replace(/pub fnc (\w+)\(([^)]*)\): (?:int|bool) \{/g,(_,name,args)=>'function '+name+'('+args.split(',').map(x=>x.trim().split(/\s+/).at(-1)).join(',')+') {')
-   .replace(/\bif ([^\n]+?) then/g,(_,condition)=>'if ('+condition+') {')
+   .replace(/\bif ([^\n]+?) (?:then|do)\b/g,(_,condition)=>'if ('+condition+') {')
    .replace(/\bfi\b/g,'}').replace(/(?<![\w])\d+(?![\w])/g,x=>x+'n');
- const model=new Function(js+'\nreturn {perf_valid_probe,perf_should_sample,perf_duration_ns,perf_can_record,perf_next_dropped};')();
+ const model=new Function('const Integer={rem:(a,b)=>a%b};\n'+js+'\nreturn {perf_valid_probe,perf_should_sample,perf_duration_ns,perf_can_record,perf_next_dropped};')();
  const values=[-1n,0n,1n,2n,65535n,65536n,65537n,2147483646n,2147483647n,9223372036854775807n];
  for(const x of values){
    assert.equal(model.perf_valid_probe(x),x>=1n&&x<=2147483647n);
