@@ -1,7 +1,9 @@
 //! SystemVerilog back end for the `int` profile: one module per function, and
 //! two per actor: the logic of a turn, and the registers around it.
 
-use crate::int_hir::{Actor, ArithOp, CmpOp, Expr, Function, Library, LogicOp, Turn, Ty, Value};
+use crate::int_hir::{
+    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Turn, Ty, Value,
+};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -24,10 +26,13 @@ pub fn emit(library: &Library) -> String {
     out
 }
 
-fn logic(ty: Ty) -> &'static str {
+fn logic(ty: Ty) -> String {
     match ty {
-        Ty::Int => "logic signed [63:0]",
-        Ty::Bool => "logic",
+        Ty::Int(IntTy { signed, bits }) => {
+            let sign = if signed { "signed " } else { "" };
+            format!("logic {sign}[{}:0]", bits - 1)
+        }
+        Ty::Bool => "logic".into(),
     }
 }
 
@@ -58,7 +63,7 @@ fn module(f: &Function, out: &mut String) {
             out,
             "    assign out_fault = {};\n    assign out_result = out_fault ? {} : {};",
             fault,
-            if ty == Ty::Int { "64'sd0" } else { "1'b0" },
+            zero(ty),
             value
         ),
     };
@@ -67,15 +72,20 @@ fn module(f: &Function, out: &mut String) {
 
 fn literal(v: Value) -> String {
     match v {
-        Value::Int(v) => format!("64'sh{v:016x}"),
+        Value::Int(IntTy { signed, bits }, v) => {
+            let (sign, digits) = (if signed { "s" } else { "" }, bits as usize / 4);
+            format!("{bits}'{sign}h{:0digits$x}", v & ((1 << bits) - 1))
+        }
         Value::Bool(v) => format!("1'b{}", v as u8),
     }
 }
 
-fn zero(ty: Ty) -> &'static str {
+fn zero(ty: Ty) -> String {
     match ty {
-        Ty::Int => "64'sd0",
-        Ty::Bool => "1'b0",
+        Ty::Int(IntTy { signed, bits }) => {
+            format!("{bits}'{}d0", if signed { "s" } else { "" })
+        }
+        Ty::Bool => "1'b0".into(),
     }
 }
 
@@ -283,7 +293,7 @@ impl Body {
     }
 
     /// Returns the value and the condition under which computing it faults.
-    /// Every `int` operand is a signed 64-bit name or literal, so comparisons are
+    /// Both operands of an operator are names or literals of one type, so comparisons are
     /// signed and the 65-bit wires below sign-extend their operands.
     fn lower(&mut self, e: &Expr) -> (String, Option<String>) {
         match e {
@@ -295,7 +305,7 @@ impl Body {
                 (v, either(fv, fb))
             }
             Expr::Const(v) => (literal(*v), None),
-            Expr::Arith { op, lhs, rhs } => {
+            Expr::Arith { op, ty, lhs, rhs } => {
                 let (a, fa) = self.lower(lhs);
                 let (b, fb) = self.lower(rhs);
                 let n = self.next;
@@ -304,13 +314,20 @@ impl Body {
                     ArithOp::Add => "+",
                     ArithOp::Sub => "-",
                 };
+                let sign = if ty.signed { "signed " } else { "" };
+                let (top, high) = (ty.bits, ty.bits - 1);
                 let _ = write!(
                     self.wires,
-                    "    wire signed [64:0] t_{n} = {a} {op} {b};\n    \
-                 wire signed [63:0] v_{n} = t_{n}[63:0];\n"
+                    "    wire {sign}[{top}:0] t_{n} = {a} {op} {b};\n    \
+                 wire {sign}[{high}:0] v_{n} = t_{n}[{high}:0];\n"
                 );
-                // The exact result fits when both top bits agree.
-                let fault = format!("(t_{n}[64] ^ t_{n}[63])");
+                // One more bit holds the exact result. It fits if that bit
+                // repeats the sign, or is zero for an unsigned type.
+                let fault = if ty.signed {
+                    format!("(t_{n}[{top}] ^ t_{n}[{high}])")
+                } else {
+                    format!("t_{n}[{top}]")
+                };
                 (format!("v_{n}"), either(either(fa, fb), Some(fault)))
             }
             Expr::Compare { op, lhs, rhs } => {

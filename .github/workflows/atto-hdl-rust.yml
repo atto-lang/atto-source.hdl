@@ -109,6 +109,7 @@ jobs:
           grep -F 'CIRCT_EQUIVALENCE_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'CORE_TYPES_RTL_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'INT_PROFILE_PASS:' "$RUNNER_TEMP/circt.log"
+          grep -F 'SIZED_INTEGER_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'CLOCKED_ACTOR_PASS:' "$RUNNER_TEMP/circt.log"
       - name: Simulate a clocked actor from both back ends
         run: |

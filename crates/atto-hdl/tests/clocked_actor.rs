@@ -1,7 +1,7 @@
 //! Serial actors in the `int` profile: turn semantics, admission and ports.
 //! `tests/circt.rs` proves the clocked behavior.
 
-use atto_hdl::int_hir::{EvalError, Value};
+use atto_hdl::int_hir::{EvalError, IntTy, Value};
 use atto_hdl::{compile_int, parse_int, Emit};
 
 const ACCUMULATOR: &str = include_str!("../../../tests/fixtures/clocked-actor-v1/accumulator.atto");
@@ -22,16 +22,33 @@ fn code(source: &str) -> &'static str {
     parse_int(source).expect_err(source).code
 }
 
+/// The worked example of atto-spec `proposals/clocked-hardware-actors-v1.md`.
+#[test]
+fn a_u8_accumulator_fails_past_255() {
+    let source = ACCUMULATOR.replace("int", "u8");
+    let library = parse_int(&source).unwrap();
+    let u8 = |v| Value::Int(IntTy::unsigned(8), v);
+    let turn = |total, amount| {
+        let turn = library.evaluate_turn("Accumulator", &[u8(total)], &[u8(amount)]);
+        turn.unwrap()
+    };
+    assert_eq!(turn(0, 200), Ok((u8(200), vec![u8(200)])));
+    assert_eq!(turn(200, 100), Err(EvalError::Fault));
+    assert_eq!(turn(200, 5), Ok((u8(205), vec![u8(205)])));
+    let too_big = source.replace("total: 0", "total: 256");
+    assert_eq!(code(&too_big), "HDL_LITERAL_RANGE");
+}
+
 #[test]
 fn turns_update_state_and_reply() {
     let run = |body: &str, total: i64, amount: i64| {
         let source = actor(&format!("critical-write |s| -> {{ {body} }}"));
         let library = parse_int(&source).unwrap_or_else(|e| panic!("{body}: {e}"));
-        let state = [Value::Int(total), Value::Bool(false)];
-        let turn = library.evaluate_turn("A", &state, &[Value::Int(amount)]);
+        let state = [Value::int(total), Value::Bool(false)];
+        let turn = library.evaluate_turn("A", &state, &[Value::int(amount)]);
         turn.unwrap().map(|(reply, state)| {
             let int = |v: &Value| match v {
-                Value::Int(v) => *v,
+                Value::Int(_, v) => *v as i64,
                 Value::Bool(v) => *v as i64,
             };
             (int(&reply), int(&state[0]), int(&state[1]))
@@ -136,13 +153,13 @@ fn actors_call_functions_and_share_a_file() {
         actor("critical-write |s| -> { s.total = twice(mail.value.amount); return 0; }")
     );
     let library = parse_int(&source).unwrap();
-    let state = [Value::Int(0), Value::Bool(false)];
+    let state = [Value::int(0), Value::Bool(false)];
     let turn = |amount| {
         library
-            .evaluate_turn("A", &state, &[Value::Int(amount)])
+            .evaluate_turn("A", &state, &[Value::int(amount)])
             .unwrap()
     };
-    assert_eq!(turn(4).unwrap().1[0], Value::Int(8));
+    assert_eq!(turn(4).unwrap().1[0], Value::int(8));
     assert_eq!(turn(i64::MAX), Err(EvalError::Fault));
     let sv = compile_int(&source, Emit::SystemVerilog).unwrap();
     for module in ["ores_twice", "ores_A_turn", "ores_A"] {

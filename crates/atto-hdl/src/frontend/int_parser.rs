@@ -1,5 +1,5 @@
-//! Parser for the `int` profile: functions and serial actors over `int` and
-//! `bool`, each returning on every path. The JavaScript reference has no
+//! Parser for the `int` profile: functions and serial actors over integers
+//! and `bool`, each returning on every path. The JavaScript reference has no
 //! such profile, so nothing here affects parity.
 
 use super::lexer::{Token, EOF};
@@ -7,12 +7,14 @@ use super::parser::{is_ident, rtl_ident};
 use crate::error::{fail, Fail};
 use crate::hir::MAX_EXPR_DEPTH;
 use crate::int_hir::{
-    Actor, ArithOp, CmpOp, Expr, Function, Library, LogicOp, Param, StateField, Turn, Ty, Value,
+    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Param, StateField, Turn, Ty,
+    Value,
 };
 
 const MAX_PARAMS: usize = 16;
 const MAX_EXPR_NODES: usize = 1024;
 /// Words that are part of the expression or type grammar, never names.
+/// Type names are never variable names either.
 const KEYWORDS: &[&str] = &[
     "true",
     "false",
@@ -33,10 +35,6 @@ const KEYWORDS: &[&str] = &[
     "var",
     "mut",
     "final",
-    "int",
-    "i64",
-    "int64",
-    "bool",
     "void",
     "return",
     "fnc",
@@ -44,6 +42,23 @@ const KEYWORDS: &[&str] = &[
     "use",
     "namespace",
 ];
+
+/// Every spelling in atto-spec `contracts/primitive-type-naming-v1.json` of the
+/// types supported here.
+fn type_named(name: &str) -> Option<Ty> {
+    Some(Ty::Int(match name {
+        "bool" | "boolean" => return Some(Ty::Bool),
+        "int" | "i64" | "int64" => IntTy::INT,
+        "i8" | "int8" => IntTy::signed(8),
+        "i16" | "int16" => IntTy::signed(16),
+        "i32" | "int32" => IntTy::signed(32),
+        "u8" | "uint8" => IntTy::unsigned(8),
+        "u16" | "uint16" => IntTy::unsigned(16),
+        "u32" | "uint32" => IntTy::unsigned(32),
+        "u64" | "uint64" | "uint" => IntTy::unsigned(64),
+        _ => return None,
+    }))
+}
 
 /// Bounds on the hardware that calls can multiply into.
 const MAX_CALL_DEPTH: usize = 64;
@@ -88,6 +103,8 @@ struct Parser<'a> {
     i: usize,
     signatures: &'a [Signature],
     params: &'a [Param],
+    /// What `return` gives back.
+    returns: Ty,
     nodes: usize,
     /// Variables in scope, innermost last.
     locals: Vec<(String, Binding)>,
@@ -167,6 +184,7 @@ impl<'a> Parser<'a> {
             i,
             signatures: &[],
             params: &[],
+            returns: Ty::Bool,
             nodes: 0,
             locals: Vec::new(),
             actor: None,
@@ -232,7 +250,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
     let mut functions = Vec::new();
     for f in &signatures {
         let mut p = Parser::at(ts, f.body);
-        (p.signatures, p.params) = (&signatures, &f.params);
+        (p.signatures, p.params, p.returns) = (&signatures, &f.params, f.returns);
         let at = p.peek().at;
         let body = p.block(0)?.into_expr();
         p.expect("}")?;
@@ -362,7 +380,10 @@ impl<'a> Parser<'a> {
     }
     fn ident(&mut self) -> Result<String, Fail> {
         let t = self.take();
-        if !is_ident(&t.value) || KEYWORDS.contains(&t.value.as_str()) {
+        if !is_ident(&t.value)
+            || KEYWORDS.contains(&t.value.as_str())
+            || type_named(&t.value).is_some()
+        {
             return fail("HDL_IDENT", t.at, "expected identifier");
         }
         if !rtl_ident(&t.value) {
@@ -372,11 +393,13 @@ impl<'a> Parser<'a> {
     }
     fn ty(&mut self) -> Result<Ty, Fail> {
         let t = self.take();
-        match t.value.as_str() {
-            "int" | "i64" | "int64" => Ok(Ty::Int),
-            "bool" => Ok(Ty::Bool),
-            other => {
-                let detail = format!("the int profile supports int and bool, got {}", other);
+        match type_named(&t.value) {
+            Some(ty) => Ok(ty),
+            None => {
+                let detail = format!(
+                    "the int profile supports bool, int, i8 to i32 and u8 to u64, got {}",
+                    t.value
+                );
                 fail("HDL_TYPE", t.at, detail)
             }
         }
@@ -493,7 +516,7 @@ impl<'a> Parser<'a> {
         let name = self.ident()?;
         let mode = self.peek().at;
         if !(self.eat("implements") && self.eat("UnaryRequest") && self.eat("<")) {
-            let detail = "a message class must implement UnaryRequest<int> or UnaryRequest<bool>";
+            let detail = "a message class must implement UnaryRequest<T>, for an integer or bool";
             return fail("HDL_MESSAGE_MODE", mode, detail);
         }
         let reply = self.ty()?;
@@ -669,17 +692,15 @@ impl<'a> Parser<'a> {
         if !self.eat(":") {
             self.expect("=")?;
         }
-        let value = self.expression(0)?;
-        self.require(&value, field.ty, at)?;
+        let mut value = self.expression(0)?;
+        self.coerce(&mut value, field.ty, at)?;
         self.end_statement()?;
         match value.constant() {
             Some(Ok(initial)) => state.push(StateField {
                 name: field.name,
                 initial,
             }),
-            Some(Err(_)) => {
-                return fail("HDL_CONSTANT_OVERFLOW", at, "constant exceeds signed i64")
-            }
+            Some(Err(_)) => return fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
             None => {
                 let detail = "a state field needs a compile-time initial value";
                 return fail("HDL_CONSTANT_REQUIRED", at, detail);
@@ -740,12 +761,14 @@ impl<'a> Parser<'a> {
             state: h.state.iter().map(current).collect(),
             writes: 0,
         });
+        self.returns = message.reply;
         let turn = if self.eat("{") {
             let turn = self.block(0)?;
             self.expect("}")?;
             turn
         } else {
-            let reply = self.expression(0)?;
+            let mut reply = self.expression(0)?;
+            self.adapt(&mut reply, message.reply, start)?;
             self.done(reply)
         };
         self.expect(")")?;
@@ -777,11 +800,11 @@ impl<'a> Parser<'a> {
         self.take();
         let field = self.take();
         self.take();
-        let value = self.expression(d + 1)?;
+        let mut value = self.expression(d + 1)?;
         self.end_statement()?;
         self.count_node(field.at)?;
         let (k, ty) = self.field(field)?;
-        self.require(&value, ty, field.at)?;
+        self.coerce(&mut value, ty, field.at)?;
         let scope = self.actor.as_mut().expect("inside handle_state");
         if !scope.writable {
             let detail = "state is read-only inside critical-read";
@@ -857,7 +880,9 @@ impl<'a> Parser<'a> {
             if !self.eat("^") {
                 self.expect("return")?;
             }
-            let e = self.expression(d)?;
+            let at = self.peek().at;
+            let mut e = self.expression(d)?;
+            self.adapt(&mut e, self.returns, at)?;
             self.end_statement()?;
             return Ok(self.done(e));
         }
@@ -930,8 +955,7 @@ impl<'a> Parser<'a> {
         let next = self.ts.get(self.i + 1).map_or("", |t| t.value.as_str());
         match self.peek().value.as_str() {
             "val" | "const" | "let" | "var" | "mut" | "final" => true,
-            "int" | "i64" | "int64" | "bool" => is_ident(next),
-            _ => false,
+            v => type_named(v).is_some() && is_ident(next),
         }
     }
 
@@ -949,7 +973,7 @@ impl<'a> Parser<'a> {
             return self.mutable(t.at);
         }
         let mut declared = None;
-        if !self.is(EOF) && matches!(self.peek().value.as_str(), "int" | "i64" | "int64" | "bool") {
+        if type_named(&self.peek().value).is_some() {
             declared = Some(self.ty()?);
         }
         let at = self.peek().at;
@@ -966,8 +990,11 @@ impl<'a> Parser<'a> {
             return fail("HDL_DUPLICATE", at, detail);
         }
         self.expect("=")?;
-        let value = self.expression(d + 1)?;
-        self.require(&value, declared.unwrap_or(value.ty()), at)?;
+        let mut value = self.expression(d + 1)?;
+        match declared {
+            Some(ty) => self.coerce(&mut value, ty, at)?,
+            None => self.adapt(&mut value, Ty::INT, at)?,
+        }
         self.count_node(at)?;
         if !constant {
             let ty = value.ty();
@@ -979,7 +1006,7 @@ impl<'a> Parser<'a> {
                 self.locals.push((name, Binding::Constant(v)));
                 Ok(None)
             }
-            Some(Err(_)) => fail("HDL_CONSTANT_OVERFLOW", at, "constant exceeds signed i64"),
+            Some(Err(_)) => fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
             None => {
                 let detail = "a constant needs a compile-time value; use val for a runtime one";
                 fail("HDL_CONSTANT_REQUIRED", at, detail)
@@ -1042,6 +1069,24 @@ impl<'a> Parser<'a> {
         self.expect("else")?;
         let last = self.arm(d)?;
         self.expect("fi")?;
+        self.choose_value(arms, last)
+    }
+
+    /// As `choose`, but a literal arm takes the type of the others.
+    fn choose_value(
+        &mut self,
+        mut arms: Vec<(usize, Expr, Expr)>,
+        mut last: Expr,
+    ) -> Result<Expr, Fail> {
+        let values = arms.iter().map(|(_, _, e)| e).chain([&last]);
+        let typed = values.map(Expr::ty).find(|ty| *ty != Ty::LITERAL);
+        if let Some(ty) = typed {
+            for (at, _, e) in &mut arms {
+                self.adapt(e, ty, *at)?;
+            }
+            let at = arms[0].0;
+            self.adapt(&mut last, ty, at)?;
+        }
         self.choose(arms, last)
     }
 
@@ -1106,7 +1151,7 @@ impl<'a> Parser<'a> {
         let yes = self.expression(d + 1)?;
         self.expect(":")?;
         let no = self.expression(d + 1)?;
-        self.choose(vec![(at, cond, yes)], no)
+        self.choose_value(vec![(at, cond, yes)], no)
     }
 
     /// Boolean `^^`/`xor` is inequality, and always evaluates both sides.
@@ -1152,7 +1197,7 @@ impl<'a> Parser<'a> {
 
     /// Comparisons do not chain: `a < b < c` is a syntax error.
     fn comparison(&mut self, d: usize) -> Result<Expr, Fail> {
-        let a = self.additive(d)?;
+        let mut a = self.additive(d)?;
         let op = match self.peek().value.as_str() {
             "==" => CmpOp::Eq,
             "!=" => CmpOp::Ne,
@@ -1163,9 +1208,13 @@ impl<'a> Parser<'a> {
             _ => return Ok(a),
         };
         let at = self.take().at;
-        let b = self.additive(d)?;
-        let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
-        self.require(&a, if equality { a.ty() } else { Ty::Int }, at)?;
+        let mut b = self.additive(d)?;
+        self.unify(&mut a, &mut b, at)?;
+        self.adapt(&mut a, Ty::INT, at)?;
+        self.adapt(&mut b, Ty::INT, at)?;
+        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            self.integer(&a, at)?;
+        }
         self.require(&b, a.ty(), at)?;
         self.count_node(at)?;
         Ok(Expr::Compare {
@@ -1189,23 +1238,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Constant operands are computed here, so a constant overflow is a
-    /// compile error instead of a circuit that always faults.
-    fn arith(&mut self, op: ArithOp, a: Expr, b: Expr, at: usize) -> Result<Expr, Fail> {
-        self.require(&a, Ty::Int, at)?;
-        self.require(&b, Ty::Int, at)?;
+    /// Two literals stay a literal, which is computed once its type is known.
+    fn arith(&mut self, op: ArithOp, mut a: Expr, mut b: Expr, at: usize) -> Result<Expr, Fail> {
+        self.unify(&mut a, &mut b, at)?;
+        let ty = self.integer(&a, at)?;
+        self.require(&b, a.ty(), at)?;
         self.count_node(at)?;
-        if let (Expr::Const(Value::Int(x)), Expr::Const(Value::Int(y))) = (&a, &b) {
-            return match op.apply(*x, *y) {
-                Some(v) => Ok(Expr::Const(Value::Int(v))),
-                None => fail("HDL_CONSTANT_OVERFLOW", at, "constant exceeds signed i64"),
-            };
-        }
-        Ok(Expr::Arith {
+        let mut e = Expr::Arith {
             op,
+            ty,
             lhs: Box::new(a),
             rhs: Box::new(b),
-        })
+        };
+        if ty != IntTy::LITERAL {
+            fold(&mut e, at)?;
+        }
+        Ok(e)
     }
 
     fn unary(&mut self, d: usize) -> Result<Expr, Fail> {
@@ -1225,7 +1273,7 @@ impl<'a> Parser<'a> {
                 return self.literal(true);
             }
             let e = self.unary(d + 1)?;
-            return self.arith(ArithOp::Sub, Expr::Const(Value::Int(0)), e, t.at);
+            return self.arith(ArithOp::Sub, Expr::Const(Ty::LITERAL.zero()), e, t.at);
         }
         self.primary(d)
     }
@@ -1249,7 +1297,10 @@ impl<'a> Parser<'a> {
             "false" => return Ok(Expr::Const(Value::Bool(false))),
             _ => {}
         }
-        if !is_ident(&t.value) || KEYWORDS.contains(&t.value.as_str()) {
+        if !is_ident(&t.value)
+            || KEYWORDS.contains(&t.value.as_str())
+            || type_named(&t.value).is_some()
+        {
             let detail = format!("expected expression, got {}", t.value);
             return fail("HDL_SYNTAX", t.at, detail);
         }
@@ -1319,8 +1370,8 @@ impl<'a> Parser<'a> {
                 let detail = "unknown, repeated or extra argument";
                 return fail("HDL_ARGUMENTS", t.at, detail);
             };
-            let e = self.expression(d + 1)?;
-            self.require(&e, callee.params[slot].ty, t.at)?;
+            let mut e = self.expression(d + 1)?;
+            self.coerce(&mut e, callee.params[slot].ty, t.at)?;
             slots[slot] = Some(e);
             if !self.eat(",") {
                 break;
@@ -1347,8 +1398,47 @@ impl<'a> Parser<'a> {
         }
         let text = format!("{}{}", if negative { "-" } else { "" }, t.value);
         match text.parse() {
-            Ok(v) => Ok(Expr::Const(Value::Int(v))),
-            Err(_) => fail("HDL_LITERAL_RANGE", t.at, "literal exceeds signed i64"),
+            Ok(v) if (i64::MIN.into()..=u64::MAX.into()).contains(&v) => {
+                Ok(Expr::Const(Value::Int(IntTy::LITERAL, v)))
+            }
+            _ => fail(
+                "HDL_LITERAL_RANGE",
+                t.at,
+                "literal exceeds every integer type",
+            ),
+        }
+    }
+
+    /// If one operand is a literal, give it the type of the other.
+    fn unify(&self, a: &mut Expr, b: &mut Expr, at: usize) -> Result<(), Fail> {
+        if b.ty() != Ty::LITERAL {
+            self.adapt(a, b.ty(), at)?;
+        } else if a.ty() != Ty::LITERAL {
+            self.adapt(b, a.ty(), at)?;
+        }
+        Ok(())
+    }
+
+    /// Give a literal the type `want`, or `int` if that is not an integer.
+    /// Anything else keeps its type.
+    fn adapt(&self, e: &mut Expr, want: Ty, at: usize) -> Result<(), Fail> {
+        match want {
+            _ if e.ty() != Ty::LITERAL => Ok(()),
+            Ty::Int(ty) => retype(e, ty, at),
+            Ty::Bool => retype(e, IntTy::INT, at),
+        }
+    }
+
+    /// Adapt a literal, then require the type `want`.
+    fn coerce(&self, e: &mut Expr, want: Ty, at: usize) -> Result<(), Fail> {
+        self.adapt(e, want, at)?;
+        self.require(e, want, at)
+    }
+
+    fn integer(&self, e: &Expr, at: usize) -> Result<IntTy, Fail> {
+        match e.ty() {
+            Ty::Int(ty) => Ok(ty),
+            Ty::Bool => fail("HDL_MISMATCH", at, "expected an integer, got bool"),
         }
     }
 
@@ -1369,10 +1459,57 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn spell(ty: Ty) -> &'static str {
+const OVERFLOW: &str = "constant is out of range for its type";
+
+/// Replace arithmetic on constants by its value, so a constant overflow is a
+/// compile error instead of a circuit that always faults.
+fn fold(e: &mut Expr, at: usize) -> Result<(), Fail> {
+    let Expr::Arith { op, ty, lhs, rhs } = e else {
+        return Ok(());
+    };
+    if let (Expr::Const(Value::Int(_, a)), Expr::Const(Value::Int(_, b))) = (&**lhs, &**rhs) {
+        match op.apply(*ty, *a, *b) {
+            Some(v) => *e = Expr::Const(Value::Int(*ty, v)),
+            None => return fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
+        }
+    }
+    Ok(())
+}
+
+/// Give an untyped literal expression a type. Every literal in it, and every
+/// step of its arithmetic, must be in range.
+fn retype(e: &mut Expr, want: IntTy, at: usize) -> Result<(), Fail> {
+    match e {
+        Expr::Const(Value::Int(ty, v)) => {
+            if !want.contains(*v) {
+                let detail = format!("{v} is out of range for {}", spell(Ty::Int(want)));
+                return fail("HDL_LITERAL_RANGE", at, detail);
+            }
+            *ty = want;
+        }
+        Expr::Arith { ty, lhs, rhs, .. } => {
+            retype(lhs, want, at)?;
+            retype(rhs, want, at)?;
+            *ty = want;
+            fold(e, at)?;
+        }
+        Expr::If { yes, no, .. } => {
+            retype(yes, want, at)?;
+            retype(no, want, at)?;
+        }
+        Expr::Let { body, .. } => retype(body, want, at)?,
+        _ => unreachable!("other expressions are typed when built"),
+    }
+    Ok(())
+}
+
+fn spell(ty: Ty) -> String {
     match ty {
-        Ty::Int => "int",
-        Ty::Bool => "bool",
+        Ty::LITERAL => "an integer literal".into(),
+        Ty::INT => "int".into(),
+        Ty::Int(IntTy { signed: true, bits }) => format!("i{bits}"),
+        Ty::Int(IntTy { bits, .. }) => format!("u{bits}"),
+        Ty::Bool => "bool".into(),
     }
 }
 
