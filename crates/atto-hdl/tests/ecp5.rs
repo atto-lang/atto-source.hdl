@@ -20,9 +20,6 @@ use std::sync::Mutex;
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 /// Placement is random, so every design is placed with several seeds.
 const SEEDS: [u32; 3] = [1, 2, 3];
-/// Every design here must reach this clock with every seed. It is a guard
-/// against a large loss of speed, not a claim about any one design.
-const FLOOR_MHZ: f64 = 25.0;
 
 struct TempDir(PathBuf);
 
@@ -54,6 +51,9 @@ struct Design {
     module: &'static str,
     source: String,
     backend: Emit,
+    /// About 80% of the speed measured when this was written. Every seed must
+    /// reach it, which catches a large loss of speed.
+    floor_mhz: f64,
     /// A script that simulates this design, and its extra argument.
     simulate: Option<(&'static str, &'static str)>,
 }
@@ -107,6 +107,7 @@ fn designs() -> Vec<Design> {
             module: "ores_level_alarm",
             source: fixture("actor-pipeline-v1/level-alarm.atto"),
             backend,
+            floor_mhz: 160.0,
             simulate: Some(("actor-pipeline-rtl.mjs", "")),
         });
         all.push(Design {
@@ -114,15 +115,24 @@ fn designs() -> Vec<Design> {
             module: "ores_Accumulator",
             source: fixture("clocked-actor-v1/accumulator.atto"),
             backend,
+            floor_mhz: 110.0,
             simulate: Some(("clocked-actor-rtl.mjs", "2")),
         });
     }
-    for (adds, capacity) in [(0, 2), (2, 2), (4, 2), (8, 2), (1, 16), (1, 64)] {
+    for (adds, capacity, floor_mhz) in [
+        (0, 2, 180.0),
+        (2, 2, 85.0),
+        (4, 2, 58.0),
+        (8, 2, 34.0),
+        (1, 16, 90.0),
+        (1, 64, 80.0),
+    ] {
         all.push(Design {
             label: format!("{adds} int additions, mailbox {capacity}"),
             module: "ores_Adder",
             source: adder(adds, capacity),
             backend: Emit::SystemVerilog,
+            floor_mhz,
             simulate: None,
         });
     }
@@ -374,8 +384,10 @@ fn actors_fit_and_run_on_an_ecp5() {
         );
         slowest.insert(design.label.as_str(), worst.mhz);
     }
-    for (label, mhz) in &slowest {
-        assert!(*mhz >= FLOOR_MHZ, "{label} reaches only {mhz:.1} MHz");
+    for (design, size) in designs.iter().zip(&sizes) {
+        println!("{}: {size:?}", design.label);
+        let (label, mhz) = (&design.label, slowest[design.label.as_str()]);
+        assert!(mhz >= design.floor_mhz, "{label} reaches only {mhz:.1} MHz");
     }
     // The measurement must notice a longer turn.
     assert!(

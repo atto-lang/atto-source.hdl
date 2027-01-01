@@ -180,7 +180,39 @@ define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());
   time. `tests/clocked-actor-rtl.mjs` and `tests/actor-pipeline-rtl.mjs` simulate
   longer random runs.
 
-These checks say nothing about timing, placement or a physical device.
+* `tests/ecp5.rs` runs in the `ecp5` CI job. It places actors on a real FPGA
+  family and checks their clock speed; see below. It also runs the two
+  simulations above on the synthesized FPGA cells of both back ends.
+
+No check has run on a physical device.
+
+## Size and speed on an FPGA
+
+An actor does a whole turn in one clock cycle, so a longer turn means a slower
+clock for everything on that clock. These are the results for a Lattice ECP5
+LFE5U-25F (24,288 LUTs) in its slowest speed grade, placed with three seeds by
+the Yosys and nextpnr versions pinned in `.github/workflows/atto-hdl-rust.yml`.
+Speeds are the tool's estimates for paths between registers.
+
+| Design | LUTs | Flip-flops | MHz |
+| --- | ---: | ---: | ---: |
+| `level-alarm.atto`, three stages of `u8` and `u16` | 230 | 124 | 205 to 210 |
+| The same, through CIRCT | 186 | 124 | 204 to 205 |
+| `accumulator.atto`, one `int` addition per turn | 212 | 261 | 144 to 146 |
+| The same, through CIRCT | 212 | 261 | 139 to 143 |
+| No addition | 589 | 195 | 228 to 246 |
+| Two `int` additions | 405 | 389 | 108 to 110 |
+| Four `int` additions | 664 | 645 | 74 to 76 |
+| Eight `int` additions | 1186 | 1157 | 44 to 45 |
+| One `int` addition, mailbox of 16 | 1164 | 1160 | 118 to 127 |
+| One `int` addition, mailbox of 64 | 4371 | 4234 | 100 to 109 |
+
+* Each further checked 64-bit addition in a turn adds a little over 2 ns.
+* Each addition after the first also adds a 64-bit message field here, and so
+  two more 64-bit mailbox registers.
+* A large mailbox is the limit in both size and speed: from 16 messages up, its
+  slowest path has less logic than one addition and is mostly wiring.
+* CI fails if a design falls below about 80% of these speeds.
 
 ## Toward the canonical front end
 
