@@ -43,17 +43,19 @@ const KEYWORDS: &[&str] = &[
     "namespace",
 ];
 
+/// Every spelling in atto-spec `contracts/primitive-type-naming-v1.json` of the
+/// types supported here.
 fn type_named(name: &str) -> Option<Ty> {
     Some(Ty::Int(match name {
-        "bool" => return Some(Ty::Bool),
+        "bool" | "boolean" => return Some(Ty::Bool),
         "int" | "i64" | "int64" => IntTy::INT,
-        "i8" => IntTy::signed(8),
-        "i16" => IntTy::signed(16),
-        "i32" => IntTy::signed(32),
-        "u8" => IntTy::unsigned(8),
-        "u16" => IntTy::unsigned(16),
-        "u32" => IntTy::unsigned(32),
-        "u64" => IntTy::unsigned(64),
+        "i8" | "int8" => IntTy::signed(8),
+        "i16" | "int16" => IntTy::signed(16),
+        "i32" | "int32" => IntTy::signed(32),
+        "u8" | "uint8" => IntTy::unsigned(8),
+        "u16" | "uint16" => IntTy::unsigned(16),
+        "u32" | "uint32" => IntTy::unsigned(32),
+        "u64" | "uint64" | "uint" => IntTy::unsigned(64),
         _ => return None,
     }))
 }

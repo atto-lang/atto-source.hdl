@@ -37,12 +37,14 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 
 `--profile=int` compiles a file of one or more functions over `int` (signed
 64-bit; `i64` and `int64` are the same type), `i8`, `i16`, `i32`, `u8`, `u16`,
-`u32`, `u64` and `bool` (one bit), such as
+`u32`, `u64` (also `uint`) and `bool` (one bit), such as
 [`core/types.atto`](../../core/types.atto). Each `fnc` becomes one module.
 
 * `+`, `-` and unary `-` are checked. A module that can overflow gets an
   `out_fault` port; on a fault `out_result` is 0. Constants are computed at
   compile time, so a constant overflow is a compile error.
+* The longer spellings `int8` to `int64`, `uint8` to `uint64` and `boolean` name
+  the same types.
 * Each integer type has its own range, and a result outside it is a fault.
   Types do not mix: both operands must have the same type, and there is no
   conversion yet. A literal takes the type its context needs and must fit it,
@@ -67,7 +69,7 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
   count as one yet. Shadowing is an error, and variables end with their block
   or arm. Statements and arms nest or follow each other at most 64 deep.
-* Not supported yet: `uint`, mutable variables, imports, multiplication and division.
+* Not supported yet: mutable variables, imports, multiplication and division.
 
 ### Clocked actors
 

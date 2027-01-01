@@ -151,11 +151,35 @@ fn sized_arithmetic_faults_exactly_when_the_result_leaves_the_type() {
             );
         }
     }
-    let spellings = ["int", "i64", "int64"].map(|ty| {
-        let source = format!("fnc f({ty} a): {ty} {{ return a + 1; }}");
-        compile_int(&source, Emit::SystemVerilog).unwrap()
-    });
-    assert!(spellings.iter().all(|s| *s == spellings[0]));
+}
+
+#[test]
+fn every_spelling_of_a_type_gives_the_same_hardware() {
+    for (name, aliases) in [
+        ("bool", &["boolean"][..]),
+        ("i8", &["int8"]),
+        ("i16", &["int16"]),
+        ("i32", &["int32"]),
+        ("i64", &["int64", "int"]),
+        ("u8", &["uint8"]),
+        ("u16", &["uint16"]),
+        ("u32", &["uint32"]),
+        ("u64", &["uint64", "uint"]),
+    ] {
+        for emit in [Emit::SystemVerilog, Emit::Mlir] {
+            let output = |ty: &str| {
+                let next = if name == "bool" { "!x" } else { "x + 1" };
+                let source =
+                    format!("fnc f({ty} a, b: {ty}): {ty} {{ val {ty} x = a; return {next}; }}");
+                compile_int(&source, emit).unwrap_or_else(|e| panic!("{source}: {e}"))
+            };
+            for alias in aliases {
+                assert_eq!(output(alias), output(name), "{alias}");
+            }
+        }
+    }
+    // Both spellings are one type, so they mix.
+    parse_int("fnc f(uint a, u64 b): uint64 { return a + b; }").unwrap();
 }
 
 #[test]
@@ -313,7 +337,6 @@ fn unsupported_or_ill_typed_source_is_rejected() {
         ),
         ("HDL_DUPLICATE", "fnc f(int a, bool a): int { return 1; }"),
         ("HDL_TYPE", "fnc f(): void { return 7; }"),
-        ("HDL_TYPE", "fnc f(uint a): int { return 1; }"),
         ("HDL_TYPE", "fnc f(u7 a): int { return 1; }"),
         ("HDL_RETURN_TYPE", "fnc f(): bool { return 1; }"),
         ("HDL_RETURN_TYPE", "fnc f(bool a): int { return a; }"),
