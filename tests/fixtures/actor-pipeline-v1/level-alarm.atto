@@ -1,0 +1,56 @@
+// A sensor pipeline: remove an offset, sum the last two readings, and pass on
+// only the sums above a threshold, numbered from 1.
+define class Reading implements OneWayMessage as
+  val u8 level;
+end
+
+define class Level implements OneWayMessage as
+  val u8 level;
+end
+
+define class Alarm implements OneWayMessage as
+  val u8 level;
+  val u16 number;
+end
+
+#[mailbox_capacity(2)]
+define serial actor Calibrate receives Reading emits Level as
+  receive(ActorMail<Reading> mail): void ::
+    emit(Level(mail.value.level - 3));
+  end
+end
+
+#[mailbox_capacity(2)]
+define serial actor Smooth receives Level emits Level as
+  state {
+    let u8 previous: 0
+  }
+
+  receive(ActorMail<Level> mail): void ::
+    val sum = self.handle_state(critical-write |s| -> {
+      val before = s.previous;
+      s.previous = mail.value.level;
+      return before + mail.value.level
+    });
+    emit(Level(sum));
+  end
+end
+
+#[mailbox_capacity(2)]
+define serial actor Threshold receives Level emits Alarm as
+  state {
+    let u16 alarms: 0
+  }
+
+  receive(ActorMail<Level> mail): void ::
+    val number = self.handle_state(critical-write |s| -> {
+      if mail.value.level > 100 { s.alarms = s.alarms + 1; return s.alarms; }
+      return s.alarms
+    });
+    if mail.value.level > 100 {
+      emit(Alarm(level: mail.value.level, number: number));
+    }
+  end
+end
+
+define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());

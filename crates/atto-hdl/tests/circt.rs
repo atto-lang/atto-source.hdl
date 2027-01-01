@@ -95,6 +95,26 @@ fn check_against_gold(ours: &str, circt: &str, name: &str, expect_equal: bool, d
     );
 }
 
+/// Prove or refute the assertions of module `check`, which instantiates a
+/// design, on every input sequence of `steps` cycles.
+fn check_sequences(check: &str, design: &str, steps: usize, holds: bool, what: &str, dir: &Path) {
+    std::fs::write(dir.join("gold.sv"), check).unwrap();
+    std::fs::write(dir.join("design.sv"), design).unwrap();
+    let script = format!(
+        "read_verilog -sv gold.sv; read_verilog -sv design.sv; hierarchy -check -top check; \
+         proc; flatten; opt; memory; opt; dffunmap; \
+         sat {} -prove-asserts -seq {steps} -show-inputs check",
+        if holds { "-verify" } else { "-falsify" }
+    );
+    let (ok, stdout, stderr) = run("yosys", &["-Q", "-T", "-p", &script], dir);
+    let wanted = if holds { PROVED } else { REFUTED };
+    let found = stdout.lines().filter(|l| l.trim() == wanted).count();
+    assert!(
+        ok && found == 1,
+        "{what}, expected equal={holds}\n{design}\n{stdout}{stderr}"
+    );
+}
+
 /// CIRCT parses, verifies and exports every admitted corpus case.
 #[test]
 #[ignore = "needs circt-opt"]
@@ -594,21 +614,8 @@ fn clocked_actors_match_the_specified_protocol() {
     let dir = TempDir::new("clocked-actors");
     let check = |gold: &str, design: &str, capacity: usize, expect_equal: bool| {
         let gold = gold.replace("CAP", &capacity.to_string());
-        std::fs::write(dir.0.join("gold.sv"), &gold).unwrap();
-        std::fs::write(dir.0.join("design.sv"), design).unwrap();
-        let script = format!(
-            "read_verilog -sv gold.sv; read_verilog -sv design.sv; hierarchy -check -top check; \
-             proc; flatten; opt; memory; opt; dffunmap; \
-             sat {} -prove-asserts -seq {STEPS} -show-inputs check",
-            if expect_equal { "-verify" } else { "-falsify" }
-        );
-        let (ok, stdout, stderr) = run("yosys", &["-Q", "-T", "-p", &script], &dir.0);
-        let wanted = if expect_equal { PROVED } else { REFUTED };
-        let found = stdout.lines().filter(|l| l.trim() == wanted).count();
-        assert!(
-            ok && found == 1,
-            "capacity {capacity}, expected equal={expect_equal}\n{design}\n{stdout}{stderr}"
-        );
+        let what = format!("capacity {capacity}");
+        check_sequences(&gold, design, STEPS, expect_equal, &what, &dir.0);
     };
     let mut proofs = 0;
     for capacity in 1..=3 {
@@ -652,6 +659,168 @@ fn clocked_actors_match_the_specified_protocol() {
     }
     println!(
         "CLOCKED_ACTOR_PASS: {proofs} proofs of {STEPS} cycles; {} mutants refuted",
+        MUTANTS.len()
+    );
+}
+
+/// A pipeline puts out what its stages would if run one message at a time.
+///
+/// The reference handles each message at the moment it is accepted, so it has
+/// no mailboxes, slots or timing. It checks that outputs are never lost,
+/// repeated, reordered or changed while waiting, that every failed turn raises
+/// `fault` once, and that the pipeline empties once input stops.
+#[test]
+#[ignore = "needs circt-opt and yosys"]
+fn pipelines_deliver_every_message_in_order() {
+    const SOURCE: &str = "
+        define class Item implements OneWayMessage as val u8 x; end
+        define class Pair implements OneWayMessage as val u8 x; val bool big; end
+        #[mailbox_capacity(CAP)]
+        define serial actor First receives Item emits Pair as
+          receive(ActorMail<Item> mail): void ::
+            emit(Pair(x: mail.value.x + 1, big: mail.value.x > 9));
+          end
+        end
+        #[mailbox_capacity(CAP)]
+        define serial actor Second receives Pair emits Item as
+          state { let u8 last: 7 }
+          receive(ActorMail<Pair> mail): void ::
+            val old = self.handle_state(critical-write |s| -> {
+              val old = s.last;
+              s.last = mail.value.x;
+              return old;
+            });
+            if mail.value.big { emit(Item(old + mail.value.x)); }
+          end
+        end
+        const both = Actor.pipe(First(), Second());";
+    const CHECK: &str = "
+        // Starts with a reset; more resets may follow at any time.
+        module check(input clk, input again, input in_valid, input [7:0] in_x,
+                     input out_ready, input restart_0, input restart_1);
+          reg started = 0;
+          always @(posedge clk) started <= 1;
+          wire rst = again | ~started;
+          wire in_ready, out_valid, fault_0, fault_1;
+          wire [7:0] out_x;
+          ores_both d(.clk(clk), .rst(rst), .in_valid(in_valid), .in_x(in_x), .in_ready(in_ready),
+                      .out_valid(out_valid), .out_x(out_x), .out_ready(out_ready),
+                      .fault_0(fault_0), .restart_0(restart_0),
+                      .fault_1(fault_1), .restart_1(restart_1));
+          // Expected messages. At most 6 are inside the pipeline at once.
+          reg [7:0] log [0:7];
+          reg [2:0] expected, taken;
+          reg [7:0] last;
+          // Failures that must happen, and those seen.
+          reg [2:0] must_0, must_1, seen_0, seen_1;
+          reg was_0, was_1;
+          // One message through both stages.
+          wire accept = in_valid & in_ready;
+          wire fails_0 = &in_x;
+          wire big = |in_x[7:4] | (in_x[3] & (in_x[2] | in_x[1]));
+          wire [7:0] y = in_x + 8'd1;
+          wire [8:0] sum = {1'b0, last} + {1'b0, y};
+          wire fails_1 = big & sum[8];
+          wire [2:0] now_0 = seen_0 + (fault_0 & ~was_0);
+          wire [2:0] now_1 = seen_1 + (fault_1 & ~was_1);
+          // Cycles in a row with nothing in the way.
+          reg [4:0] idle;
+          reg waiting;
+          reg [7:0] waiting_x;
+          always @(posedge clk) begin
+            was_0 <= fault_0; was_1 <= fault_1; seen_0 <= now_0; seen_1 <= now_1;
+            waiting <= out_valid & ~out_ready; waiting_x <= out_x;
+            if (in_valid | ~out_ready | ~restart_0 | ~restart_1) idle <= 0;
+            else if (idle != DRAIN) idle <= idle + 5'd1;
+            if (out_valid & out_ready) taken <= taken + 3'd1;
+            if (accept) begin
+              if (fails_0) must_0 <= must_0 + 3'd1;
+              else if (fails_1) must_1 <= must_1 + 3'd1;
+              else begin
+                last <= y;
+                if (big) begin log[expected] <= sum[7:0]; expected <= expected + 3'd1; end
+              end
+            end
+            if (rst) begin
+              expected <= 0; taken <= 0; last <= 7; idle <= 0; waiting <= 0; waiting_x <= 0;
+              must_0 <= 0; must_1 <= 0; seen_0 <= 0; seen_1 <= 0; was_0 <= 0; was_1 <= 0;
+            end
+          end
+          always @* if (started) begin
+            if (rst) assert(~in_ready & ~out_valid & ~fault_0 & ~fault_1);
+            else begin
+              if (out_valid) assert(taken != expected && out_x == log[taken]);
+              else assert(out_x == 0);
+              if (waiting) assert(out_valid && out_x == waiting_x);
+              if (idle == DRAIN)
+                assert(taken == expected && now_0 == must_0 && now_1 == must_1 && ~fault_0 && ~fault_1);
+            end
+          end
+        endmodule";
+    // What each deliberately wrong design does.
+    const MUTANTS: &[(&str, &str, &str)] = &[
+        (
+            "emits from a failed turn",
+            "assign out_emit = out_fault ? 1'b0 : ",
+            "assign out_emit = ",
+        ),
+        ("commits a failed turn", "if (run && !failed)", "if (run)"),
+        ("runs while failed", "&& !faulted &&", "&&"),
+        (
+            "overwrites a waiting message",
+            "(!pending || out_ready)",
+            "1'b1",
+        ),
+        (
+            "ignores a full receiver",
+            ".out_ready(link_1_ready)",
+            ".out_ready(1'b1)",
+        ),
+        (
+            "repeats a message",
+            "end else if (out_ready) begin",
+            "end else if (1'b0) begin",
+        ),
+        (
+            "loses its place in the queue",
+            "else if (run) mail_0_x <= mail_1_x;",
+            "",
+        ),
+        ("accepts when full", "count != 2'd2", "1'b1"),
+        (
+            "connects the wrong field",
+            ".in_big(link_1_big)",
+            ".in_big(1'b1)",
+        ),
+        (
+            "never restarts a stage",
+            ".restart(restart_1)",
+            ".restart(1'b0)",
+        ),
+    ];
+    let dir = TempDir::new("pipelines");
+    let mut proofs = 0;
+    // Long enough to fill every mailbox and slot, fail, and then drain.
+    for (capacity, drain, steps) in [(1, 7, 14), (2, 11, 18)] {
+        let source = SOURCE.replace("CAP", &capacity.to_string());
+        let check = CHECK.replace("DRAIN", &format!("5'd{drain}"));
+        let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
+        let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
+        for design in [&ours, &circt] {
+            let what = format!("capacity {capacity}");
+            check_sequences(&check, design, steps, true, &what, &dir.0);
+            proofs += 1;
+        }
+        if capacity == 2 {
+            for (what, from, to) in MUTANTS {
+                let wrong = ours.replace(from, to);
+                assert_ne!(ours, wrong, "{what}");
+                check_sequences(&check, &wrong, steps, false, what, &dir.0);
+            }
+        }
+    }
+    println!(
+        "ACTOR_PIPELINE_PASS: {proofs} proofs of up to 18 cycles; {} mutants refuted",
         MUTANTS.len()
     );
 }

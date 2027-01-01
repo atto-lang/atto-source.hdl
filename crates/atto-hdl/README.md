@@ -112,10 +112,40 @@ end
   statement conditional, every arm must return; an assignment cannot fall
   through past `fi`.
 * `define serial unary actor` and a `receives Add` clause are accepted.
-* Messages are classes that implement `UnaryRequest<T>`. `T` and the fields are
+* Messages are classes that implement `UnaryRequest<T>`, or `OneWayMessage` in a
+  pipeline (below). `T` and the fields are
   any of the types above.
-* Not supported yet: sending to other actors, one-way messages, and
-  turns of several cycles.
+* Not supported yet: `send` to a given actor, and turns of several cycles.
+
+### Actor pipelines
+
+Actors can pass messages along a fixed pipeline, following section 8 of the same
+proposal. [`level-alarm.atto`](../../tests/fixtures/actor-pipeline-v1/level-alarm.atto)
+is a complete example with three stages.
+
+```atto
+#[mailbox_capacity(2)]
+define serial actor Calibrate receives Reading emits Level as
+  receive(ActorMail<Reading> mail): void ::
+    emit(Level(mail.value.level - 3));
+  end
+end
+
+define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());
+```
+
+* The constant becomes the module `ores_level_alarm`, with the ready/valid ports
+  of the first stage's mailbox and the last stage's output. Stage `n` has its own
+  `fault_n` and `restart_n`.
+* A turn emits at most one message, as its last statement, on the same edge as
+  its state change. A failed turn does neither.
+* A stage starts a turn only when its output slot is free, so a full receiver
+  makes it wait and nothing is dropped. A pipeline has no loops, so its stages
+  cannot wait for each other in a circle.
+* `handle_state`, if used, comes first, as `val x = self.handle_state(...)`.
+* A pipeline has 2 to 16 stages, all from the same file, and every stage
+  declares `receives` and `emits`. Branches, merges, nested pipelines, constructor
+  arguments and replies between stages are rejected.
 
 ## Evidence
 
@@ -144,8 +174,13 @@ end
   `tests/circt.rs` proves `core/types.atto` and every operator, for all
   inputs and through both back ends, against Verilog written by hand.
 
-These checks cover combinational logic only. They say nothing about timing,
-placement or a physical device.
+* `tests/clocked_actor.rs` and `tests/actor_pipeline.rs` check what one turn does
+  and what is rejected. `tests/circt.rs` proves actors and two-stage pipelines on
+  every input sequence of a fixed number of cycles, which is not a proof for all
+  time. `tests/clocked-actor-rtl.mjs` and `tests/actor-pipeline-rtl.mjs` simulate
+  longer random runs.
+
+These checks say nothing about timing, placement or a physical device.
 
 ## Toward the canonical front end
 

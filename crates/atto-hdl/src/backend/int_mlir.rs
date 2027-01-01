@@ -1,11 +1,11 @@
-//! CIRCT back end for the `int` profile: one `hw.module` per function and two
-//! per actor, with
-//! the same port names as the SystemVerilog back end. CIRCT integers have no
+//! CIRCT back end for the `int` profile: one `hw.module` per function, two per
+//! actor and one per pipeline, with the same port names as the SystemVerilog back end. CIRCT integers have no
 //! sign, so signedness is explicit in the operations.
 
-use super::int_sv::count_width;
+use super::int_sv::{count_width, emitted, slot, stages, SlotField};
 use crate::int_hir::{
-    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Turn, Ty, Value,
+    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
+    Value,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -21,6 +21,9 @@ pub fn emit(library: &Library) -> String {
     for a in library.actors() {
         turn_module(a, &mut out);
         actor(a, &mut out);
+    }
+    for p in library.pipelines() {
+        pipeline(p, library, &mut out);
     }
     out
 }
@@ -67,7 +70,15 @@ fn turn_module(a: &Actor, out: &mut String) {
     let mut ports: Vec<String> = inputs
         .map(|p| format!("in %in_{} : {}", p.name, spell(p.ty)))
         .collect();
-    ports.push(format!("out out_result : {}", spell(a.turn.ty())));
+    match &a.emission {
+        None => ports.push(format!("out out_result : {}", spell(a.turn.ty()))),
+        Some(e) => {
+            ports.push("out out_emit : i1".into());
+            for f in &e.message {
+                ports.push(format!("out out_mail_{} : {}", f.name, spell(f.ty)));
+            }
+        }
+    }
     for s in &a.state {
         ports.push(format!(
             "out out_state_{} : {}",
@@ -83,11 +94,24 @@ fn turn_module(a: &Actor, out: &mut String) {
         ports.join(", ")
     );
     let mut b = Body::new(out);
-    let (mut values, fault) = b.turn(&a.turn);
+    let (mut values, mut fault) = b.turn(&a.turn);
+    // What leaves the actor comes first: the reply, or the emitted message.
+    let mut leaving = 1;
+    if let Some(e) = &a.emission {
+        let (result, _) = values.remove(0);
+        if let Some(name) = &e.result {
+            b.locals.insert(name.clone(), result);
+        }
+        let (emitted, f) = b.turn(&e.body);
+        fault = b.either(fault, f);
+        leaving = emitted.len();
+        values.splice(0..0, emitted);
+    }
     let fault = fault.unwrap_or_else(|| b.constant(Value::Bool(false)));
-    let (reply, ty) = values[0].clone();
-    let none = b.constant(ty.zero());
-    values[0].0 = b.op(format!("comb.mux {fault}, {none}, {reply} : {}", spell(ty)));
+    for (v, ty) in &mut values[..leaving] {
+        let none = b.constant(ty.zero());
+        *v = b.op(format!("comb.mux {fault}, {none}, {v} : {}", spell(*ty)));
+    }
     values.push((fault, Ty::Bool));
     let names: Vec<&str> = values.iter().map(|(v, _)| v.as_str()).collect();
     let types: Vec<String> = values.iter().map(|(_, ty)| spell(*ty)).collect();
@@ -98,7 +122,7 @@ fn turn_module(a: &Actor, out: &mut String) {
 /// The same registers as the SystemVerilog back end, which explains them.
 /// Registers are used before they are defined, as `hw.module` allows.
 fn actor(a: &Actor, out: &mut String) {
-    let reply = a.turn.ty();
+    let (full, fills, slot) = slot(a);
     let mut ports = vec![
         "in %clk : !seq.clock".to_string(),
         "in %rst : i1".into(),
@@ -107,11 +131,11 @@ fn actor(a: &Actor, out: &mut String) {
     for f in &a.message {
         ports.push(format!("in %in_{} : {}", f.name, spell(f.ty)));
     }
+    ports.extend(["out in_ready : i1".into(), "out out_valid : i1".into()]);
+    for f in &slot {
+        ports.push(format!("out {} : {}", f.port, spell(f.ty)));
+    }
     ports.extend([
-        "out in_ready : i1".into(),
-        "out out_valid : i1".into(),
-        "out out_error : i1".into(),
-        format!("out out_reply : {}", spell(reply)),
         "in %out_ready : i1".into(),
         "out fault : i1".into(),
         "in %restart : i1".into(),
@@ -122,18 +146,18 @@ fn actor(a: &Actor, out: &mut String) {
     let live = b.not("%rst");
     let none = b.op(format!("hw.constant 0 : {count}"));
     let one = b.op(format!("hw.constant 1 : {count}"));
-    let full = b.op(format!("hw.constant {} : {count}", a.capacity));
-    let room = b.op(format!("comb.icmp ne %count, {full} : {count}"));
+    let capacity = b.op(format!("hw.constant {} : {count}", a.capacity));
+    let room = b.op(format!("comb.icmp ne %count, {capacity} : {count}"));
     let in_ready = b.and(&live, &room);
-    let out_valid = b.and(&live, "%reply_full");
+    let out_valid = b.and(&live, &format!("%{full}"));
     let fault = b.and(&live, "%faulted");
-    // A turn needs a message, a working actor and somewhere to put the reply.
+    // A turn needs a message, a working actor and a free slot.
     let queued = b.op(format!("comb.icmp ne %count, {none} : {count}"));
     let working = b.not("%faulted");
-    let empty = b.not("%reply_full");
-    let slot = b.op(format!("comb.or {empty}, %out_ready : i1"));
+    let empty = b.not(&format!("%{full}"));
+    let free = b.op(format!("comb.or {empty}, %out_ready : i1"));
     let able = b.and(&queued, &working);
-    let run = b.and(&able, &slot);
+    let run = b.and(&able, &free);
     let push = b.and("%in_valid", &in_ready);
     let fewer = b.op(format!("comb.sub %count, {one} : {count}"));
     let left = b.op(format!("comb.mux {run}, {fewer}, %count : {count}"));
@@ -164,8 +188,21 @@ fn actor(a: &Actor, out: &mut String) {
         let (f, ty) = (&f.name, spell(f.ty));
         operands.push(format!("in_mail_{f}: %mail_0_{f}: {ty}"));
     }
-    let mut names = vec!["%result".to_string()];
-    let mut results = vec![format!("out_result: {}", spell(reply))];
+    let (mut names, mut results) = (Vec::new(), Vec::new());
+    match &a.emission {
+        None => {
+            names.push("%result".to_string());
+            results.push(format!("out_result: {}", spell(a.turn.ty())));
+        }
+        Some(e) => {
+            names.push("%emits".into());
+            results.push("out_emit: i1".into());
+            for f in &e.message {
+                names.push(format!("%emitted_{}", f.name));
+                results.push(format!("out_mail_{}: {}", f.name, spell(f.ty)));
+            }
+        }
+    }
     for s in &a.state {
         let (s, ty) = (&s.name, spell(s.initial.ty()));
         operands.push(format!("in_state_{s}: %state_{s}: {ty}"));
@@ -192,27 +229,104 @@ fn actor(a: &Actor, out: &mut String) {
         b.register(&format!("state_{}", s.name), &next, &initial, &ty);
     }
     let no = b.constant(Value::Bool(false));
-    let yes = b.constant(Value::Bool(true));
-    let nothing = b.constant(reply.zero());
-    let reply = spell(reply);
-    for (name, staged, clear, ty) in [
-        ("reply_full", &yes, &no, "i1"),
-        ("reply_error", &"%failed".to_string(), &no, "i1"),
-        ("reply", &"%result".to_string(), &nothing, &reply),
-    ] {
+    let yes = match fills {
+        None => b.constant(Value::Bool(true)),
+        Some(wire) => format!("%{wire}"),
+    };
+    let mut fields = vec![(full.to_string(), yes, no.clone(), "i1".to_string())];
+    for SlotField {
+        reg, ty, staged, ..
+    } in &slot
+    {
+        let nothing = match ty {
+            Ty::Bool => no.clone(),
+            Ty::Int(_) => b.constant(ty.zero()),
+        };
+        fields.push((reg.clone(), format!("%{staged}"), nothing, spell(*ty)));
+    }
+    for (name, staged, clear, ty) in fields {
         let kept = b.op(format!("comb.mux %out_ready, {clear}, %{name} : {ty}"));
         let next = b.op(format!("comb.mux {run}, {staged}, {kept} : {ty}"));
-        b.register(name, &next, clear, ty);
+        b.register(&name, &next, &clear, &ty);
     }
     let waiting = b.not("%restart");
     let still = b.and("%faulted", &waiting);
     let next = b.op(format!("comb.mux {run}, %failed, {still} : i1"));
     b.register("faulted", &next, &no, "i1");
-    let _ = writeln!(
-        out,
-        "  hw.output {in_ready}, {out_valid}, %reply_error, %reply, {fault} : i1, i1, i1, {}, i1\n}}",
-        reply
-    );
+    let mut shown = vec![in_ready, out_valid];
+    let mut types = vec!["i1".to_string(); 2];
+    for f in &slot {
+        shown.push(format!("%{}", f.reg));
+        types.push(spell(f.ty));
+    }
+    shown.push(fault);
+    types.push("i1".into());
+    let (shown, types) = (shown.join(", "), types.join(", "));
+    let _ = writeln!(out, "  hw.output {shown} : {types}\n}}");
+}
+
+/// The same connections as the SystemVerilog back end.
+fn pipeline(p: &Pipeline, library: &Library, out: &mut String) {
+    let stages = stages(p, library);
+    let (first, last) = (stages[0], stages[stages.len() - 1]);
+    let mut ports = vec![
+        "in %clk : !seq.clock".to_string(),
+        "in %rst : i1".into(),
+        "in %in_valid : i1".into(),
+    ];
+    for f in &first.message {
+        ports.push(format!("in %in_{} : {}", f.name, spell(f.ty)));
+    }
+    ports.push("out in_ready : i1".into());
+    ports.push("out out_valid : i1".into());
+    let (mut shown, mut types) = (vec!["%in_ready".to_string(), "%out_valid".into()], vec![]);
+    types.extend(["i1".to_string(), "i1".into()]);
+    for f in emitted(last) {
+        ports.push(format!("out out_{} : {}", f.name, spell(f.ty)));
+        shown.push(format!("%out_{}", f.name));
+        types.push(spell(f.ty));
+    }
+    ports.push("in %out_ready : i1".into());
+    for k in 0..stages.len() {
+        ports.push(format!("out fault_{k} : i1"));
+        ports.push(format!("in %restart_{k} : i1"));
+        shown.push(format!("%fault_{k}"));
+        types.push("i1".into());
+    }
+    let _ = writeln!(out, "hw.module @ores_{}({}) {{", p.name, ports.join(", "));
+    for (k, a) in stages.iter().enumerate() {
+        let (from, to) = (format!("link_{k}"), format!("link_{}", k + 1));
+        let from = if k == 0 { "in" } else { &from };
+        let to = if k + 1 == stages.len() { "out" } else { &to };
+        let mut operands = vec![
+            "clk: %clk: !seq.clock".to_string(),
+            "rst: %rst: i1".into(),
+            format!("in_valid: %{from}_valid: i1"),
+        ];
+        for Param { name: f, ty } in &a.message {
+            operands.push(format!("in_{f}: %{from}_{f}: {}", spell(*ty)));
+        }
+        operands.push(format!("out_ready: %{to}_ready: i1"));
+        operands.push(format!("restart: %restart_{k}: i1"));
+        let mut names = vec![format!("%{from}_ready"), format!("%{to}_valid")];
+        let mut results = vec!["in_ready: i1".to_string(), "out_valid: i1".into()];
+        for Param { name: f, ty } in emitted(a) {
+            names.push(format!("%{to}_{f}"));
+            results.push(format!("out_{f}: {}", spell(*ty)));
+        }
+        names.push(format!("%fault_{k}"));
+        results.push("fault: i1".into());
+        let _ = writeln!(
+            out,
+            "  {} = hw.instance \"stage_{k}\" @ores_{}({}) -> ({})",
+            names.join(", "),
+            a.name,
+            operands.join(", "),
+            results.join(", "),
+        );
+    }
+    let (shown, types) = (shown.join(", "), types.join(", "));
+    let _ = writeln!(out, "  hw.output {shown} : {types}\n}}");
 }
 
 struct Body<'a> {
@@ -231,7 +345,7 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Returns the reply, then each new state field, and the fault condition.
+    /// Returns the value and type of each output, and the fault condition.
     fn turn(&mut self, t: &Turn) -> (Vec<(String, Ty)>, Option<String>) {
         match t {
             Turn::Let { name, value, body } => {
@@ -256,10 +370,9 @@ impl<'a> Body<'a> {
                 let arm = self.select_fault(&c, fy, fnn);
                 (values, self.either(fault, arm))
             }
-            Turn::Done { reply, state } => {
-                let (v, mut fault) = self.value(reply);
-                let mut values = vec![(v, reply.ty())];
-                for e in state {
+            Turn::Done(outputs) => {
+                let (mut values, mut fault) = (Vec::new(), None);
+                for e in outputs {
                     let (v, f) = self.value(e);
                     values.push((v, e.ty()));
                     fault = self.either(fault, f);
