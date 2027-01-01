@@ -4,8 +4,8 @@ import {readFile,lstat} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {compileSource} from "../src/compiler.mjs";
 const PIN={
-  "math": "45598b642a455907152d2eceaf9a71dc35a9016f",
-  "hash": "9ab1e38142b43d5af2aa6542baaf995f95af30af",
+  "math": "ea286b2d64442e9427d94f347f749358d3feb529",
+  "hash": "6857c5059c9eee7614811201a5457735d4a3b636",
   "cell": "0a53733d981a7f9beaf7a3fbbe5a2cc27b1c07c6"
 };
 const gitBlob=bytes=>createHash('sha1')
