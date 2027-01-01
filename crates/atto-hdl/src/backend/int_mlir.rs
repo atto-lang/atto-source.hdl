@@ -4,7 +4,9 @@
 //! sign, so signedness is explicit in the operations.
 
 use super::int_sv::count_width;
-use crate::int_hir::{Actor, ArithOp, CmpOp, Expr, Function, Library, LogicOp, Turn, Ty, Value};
+use crate::int_hir::{
+    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Turn, Ty, Value,
+};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -23,10 +25,10 @@ pub fn emit(library: &Library) -> String {
     out
 }
 
-fn spell(ty: Ty) -> &'static str {
+fn spell(ty: Ty) -> String {
     match ty {
-        Ty::Int => "i64",
-        Ty::Bool => "i1",
+        Ty::Int(ty) => format!("i{}", ty.bits),
+        Ty::Bool => "i1".into(),
     }
 }
 
@@ -50,22 +52,12 @@ fn module(f: &Function, out: &mut String) {
             let _ = writeln!(out, "  hw.output {} : {}", value, ty);
         }
         Some(fault) => {
-            let zero = body.constant(match f.body.ty() {
-                Ty::Int => Value::Int(0),
-                Ty::Bool => Value::Bool(false),
-            });
+            let zero = body.constant(f.body.ty().zero());
             let gated = body.op(format!("comb.mux {}, {}, {} : {}", fault, zero, value, ty));
             let _ = writeln!(out, "  hw.output {}, {} : {}, i1", gated, fault, ty);
         }
     }
     out.push_str("}\n");
-}
-
-fn zero(ty: Ty) -> Value {
-    match ty {
-        Ty::Int => Value::Int(0),
-        Ty::Bool => Value::Bool(false),
-    }
 }
 
 /// One turn as combinational logic. The new state is meaningless on a fault.
@@ -94,11 +86,11 @@ fn turn_module(a: &Actor, out: &mut String) {
     let (mut values, fault) = b.turn(&a.turn);
     let fault = fault.unwrap_or_else(|| b.constant(Value::Bool(false)));
     let (reply, ty) = values[0].clone();
-    let none = b.constant(zero(ty));
+    let none = b.constant(ty.zero());
     values[0].0 = b.op(format!("comb.mux {fault}, {none}, {reply} : {}", spell(ty)));
     values.push((fault, Ty::Bool));
     let names: Vec<&str> = values.iter().map(|(v, _)| v.as_str()).collect();
-    let types: Vec<&str> = values.iter().map(|(_, ty)| spell(*ty)).collect();
+    let types: Vec<String> = values.iter().map(|(_, ty)| spell(*ty)).collect();
     let (names, types) = (names.join(", "), types.join(", "));
     let _ = writeln!(out, "  hw.output {names} : {types}\n}}");
 }
@@ -163,8 +155,8 @@ fn actor(a: &Actor, out: &mut String) {
                 next = b.op(format!("comb.mux {run}, {behind}, {next} : {ty}"));
             }
             next = b.op(format!("comb.mux {store}, %in_{}, {next} : {ty}", f.name));
-            let initial = b.constant(zero(f.ty));
-            b.register(&format!("mail_{k}_{}", f.name), &next, &initial, ty);
+            let initial = b.constant(f.ty.zero());
+            b.register(&format!("mail_{k}_{}", f.name), &next, &initial, &ty);
         }
     }
     let mut operands = Vec::new();
@@ -197,15 +189,16 @@ fn actor(a: &Actor, out: &mut String) {
         let (next, old) = (format!("%next_{}", s.name), format!("%state_{}", s.name));
         let next = b.op(format!("comb.mux {commit}, {next}, {old} : {ty}"));
         let initial = b.constant(s.initial);
-        b.register(&format!("state_{}", s.name), &next, &initial, ty);
+        b.register(&format!("state_{}", s.name), &next, &initial, &ty);
     }
     let no = b.constant(Value::Bool(false));
     let yes = b.constant(Value::Bool(true));
-    let nothing = b.constant(zero(reply));
+    let nothing = b.constant(reply.zero());
+    let reply = spell(reply);
     for (name, staged, clear, ty) in [
         ("reply_full", &yes, &no, "i1"),
         ("reply_error", &"%failed".to_string(), &no, "i1"),
-        ("reply", &"%result".to_string(), &nothing, spell(reply)),
+        ("reply", &"%result".to_string(), &nothing, &reply),
     ] {
         let kept = b.op(format!("comb.mux %out_ready, {clear}, %{name} : {ty}"));
         let next = b.op(format!("comb.mux {run}, {staged}, {kept} : {ty}"));
@@ -218,7 +211,7 @@ fn actor(a: &Actor, out: &mut String) {
     let _ = writeln!(
         out,
         "  hw.output {in_ready}, {out_valid}, %reply_error, %reply, {fault} : i1, i1, i1, {}, i1\n}}",
-        spell(reply)
+        reply
     );
 }
 
@@ -308,7 +301,11 @@ impl<'a> Body<'a> {
 
     fn constant(&mut self, v: Value) -> String {
         self.op(match v {
-            Value::Int(v) => format!("hw.constant {} : i64", v),
+            // CIRCT integers have no sign: write the two's-complement value.
+            Value::Int(ty, v) if v > IntTy::signed(ty.bits).max() => {
+                format!("hw.constant {} : i{}", v - (1 << ty.bits), ty.bits)
+            }
+            Value::Int(ty, v) => format!("hw.constant {v} : i{}", ty.bits),
             Value::Bool(v) => format!("hw.constant {}", v),
         })
     }
@@ -325,9 +322,18 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn sign_extend(&mut self, a: &str) -> String {
-        let sign = self.op(format!("comb.extract {} from 63 : (i64) -> i1", a));
-        self.op(format!("comb.concat {}, {} : i1, i64", sign, a))
+    /// One bit wider, with the same value.
+    fn extend(&mut self, a: &str, ty: IntTy) -> String {
+        let bits = ty.bits;
+        let top = if ty.signed {
+            self.op(format!(
+                "comb.extract {a} from {} : (i{bits}) -> i1",
+                bits - 1
+            ))
+        } else {
+            self.constant(Value::Bool(false))
+        };
+        self.op(format!("comb.concat {top}, {a} : i1, i{bits}"))
     }
 
     /// Returns the value and, if it can fault, an `i1` set when it does.
@@ -342,33 +348,42 @@ impl<'a> Body<'a> {
                 let (v, fb) = self.value(body);
                 (v, self.either(fv, fb))
             }
-            Expr::Arith { op, lhs, rhs } => {
+            Expr::Arith { op, ty, lhs, rhs } => {
                 let (a, fa) = self.value(lhs);
                 let (b, fb) = self.value(rhs);
                 let operands = self.either(fa, fb);
-                let (a, b) = (self.sign_extend(&a), self.sign_extend(&b));
+                let (a, b) = (self.extend(&a, *ty), self.extend(&b, *ty));
                 let op = match op {
                     ArithOp::Add => "add",
                     ArithOp::Sub => "sub",
                 };
-                let t = self.op(format!("comb.{} {}, {} : i65", op, a, b));
-                let v = self.op(format!("comb.extract {} from 0 : (i65) -> i64", t));
-                // The exact result fits when both top bits agree.
-                let top = self.op(format!("comb.extract {} from 64 : (i65) -> i1", t));
-                let sign = self.op(format!("comb.extract {} from 63 : (i65) -> i1", t));
-                let fault = self.op(format!("comb.xor {}, {} : i1", top, sign));
+                let (bits, wide) = (ty.bits, ty.bits + 1);
+                let t = self.op(format!("comb.{op} {a}, {b} : i{wide}"));
+                let v = self.op(format!("comb.extract {t} from 0 : (i{wide}) -> i{bits}"));
+                // The exact result fits if the extra bit repeats the sign, or
+                // is zero for an unsigned type.
+                let mut fault = self.op(format!("comb.extract {t} from {bits} : (i{wide}) -> i1"));
+                if ty.signed {
+                    let high = bits - 1;
+                    let sign = self.op(format!("comb.extract {t} from {high} : (i{wide}) -> i1"));
+                    fault = self.op(format!("comb.xor {fault}, {sign} : i1"));
+                }
                 (v, self.either(operands, Some(fault)))
             }
             Expr::Compare { op, lhs, rhs } => {
                 let (a, fa) = self.value(lhs);
                 let (b, fb) = self.value(rhs);
+                let sign = match lhs.ty() {
+                    Ty::Int(IntTy { signed: true, .. }) => "s",
+                    _ => "u",
+                };
                 let op = match op {
-                    CmpOp::Eq => "eq",
-                    CmpOp::Ne => "ne",
-                    CmpOp::Lt => "slt",
-                    CmpOp::Le => "sle",
-                    CmpOp::Gt => "sgt",
-                    CmpOp::Ge => "sge",
+                    CmpOp::Eq => "eq".into(),
+                    CmpOp::Ne => "ne".into(),
+                    CmpOp::Lt => format!("{sign}lt"),
+                    CmpOp::Le => format!("{sign}le"),
+                    CmpOp::Gt => format!("{sign}gt"),
+                    CmpOp::Ge => format!("{sign}ge"),
                 };
                 let ty = spell(lhs.ty());
                 let v = self.op(format!("comb.icmp {} {}, {} : {}", op, a, b, ty));

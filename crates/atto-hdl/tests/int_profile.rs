@@ -1,7 +1,7 @@
 //! The `int` profile: signed 64-bit `int`, `bool`, and several functions per
 //! file. Proofs over all inputs, against real tools, are in `circt.rs`.
 
-use atto_hdl::int_hir::{EvalError, Value};
+use atto_hdl::int_hir::{EvalError, IntTy, Value};
 use atto_hdl::{compile, compile_int, parse_int, Emit};
 
 const CORE_TYPES: &str = include_str!("../../../core/types.atto");
@@ -44,7 +44,7 @@ fn core_types_matches_exact_integer_ranges() {
         ("int_min_value", i64::MIN),
         ("int_max_value", i64::MAX),
     ] {
-        assert_eq!(call(name, &[]), Ok(Value::Int(value)), "{name}");
+        assert_eq!(call(name, &[]), Ok(Value::int(value)), "{name}");
     }
     let two = |bits: u32| 1i128 << bits;
     for (name, low, high) in [
@@ -64,7 +64,7 @@ fn core_types_matches_exact_integer_ranges() {
             };
             let expected = Value::Bool(low <= v && v <= high);
             assert_eq!(
-                call(name, &[Value::Int(input)]),
+                call(name, &[Value::int(input)]),
                 Ok(expected),
                 "{name}({v})"
             );
@@ -81,23 +81,170 @@ fn arithmetic_faults_exactly_when_the_result_leaves_i64() {
         let source = format!("fnc f(int a, int b): int {{ return a {op} b; }}");
         for a in EDGES {
             for b in EDGES {
-                let args = [Value::Int(a as i64), Value::Int(b as i64)];
+                let args = [Value::int(a as i64), Value::int(b as i64)];
                 let expected = i64::try_from(exact(a, b))
-                    .map(Value::Int)
+                    .map(Value::int)
                     .map_err(|_| EvalError::Fault);
                 assert_eq!(eval(&source, &args), expected, "{a} {op} {b}");
             }
         }
     }
     let negate = "fnc f(int a): int { return -a; }";
-    assert_eq!(eval(negate, &[Value::Int(7)]), Ok(Value::Int(-7)));
-    let min = [Value::Int(i64::MIN)];
+    assert_eq!(eval(negate, &[Value::int(7)]), Ok(Value::int(-7)));
+    let min = [Value::int(i64::MIN)];
     assert_eq!(eval(negate, &min), Err(EvalError::Fault));
+}
+
+const SIZED: [(&str, IntTy); 8] = [
+    ("i8", IntTy::signed(8)),
+    ("i16", IntTy::signed(16)),
+    ("i32", IntTy::signed(32)),
+    ("int", IntTy::INT),
+    ("u8", IntTy::unsigned(8)),
+    ("u16", IntTy::unsigned(16)),
+    ("u32", IntTy::unsigned(32)),
+    ("u64", IntTy::unsigned(64)),
+];
+
+/// Every pair of values for the 8-bit types, and the edges of the others.
+#[test]
+fn sized_arithmetic_faults_exactly_when_the_result_leaves_the_type() {
+    for (name, ty) in SIZED {
+        let (low, high) = (ty.min(), ty.max());
+        let values: Vec<i128> = if ty.bits == 8 {
+            (low..=high).collect()
+        } else {
+            let middle = (low + high) / 2;
+            let near = |v: i128| v - 1..=v + 1;
+            let all = near(low)
+                .chain(near(0))
+                .chain(near(middle))
+                .chain(near(high));
+            all.filter(|v| (low..=high).contains(v)).collect()
+        };
+        for (op, exact) in [
+            ("+", (|a, b| a + b) as fn(i128, i128) -> i128),
+            ("-", |a, b| a - b),
+        ] {
+            let source = format!("fnc f({name} a, {name} b): {name} {{ return a {op} b; }}");
+            let library = parse_int(&source).unwrap();
+            for &a in &values {
+                for &b in &values {
+                    let args = [Value::Int(ty, a), Value::Int(ty, b)];
+                    let result = exact(a, b);
+                    let expected = if (low..=high).contains(&result) {
+                        Ok(Value::Int(ty, result))
+                    } else {
+                        Err(EvalError::Fault)
+                    };
+                    let got = library.evaluate("f", &args).unwrap();
+                    assert_eq!(got, expected, "{name}: {a} {op} {b}");
+                }
+            }
+        }
+        let library = parse_int(&format!("fnc f({name} a): bool {{ return a > 0; }}")).unwrap();
+        for outside in [low - 1, high + 1] {
+            let got = library.evaluate("f", &[Value::Int(ty, outside)]);
+            assert!(
+                matches!(got, Some(Err(EvalError::BadInput))),
+                "{name} cannot hold {outside}"
+            );
+        }
+    }
+    let spellings = ["int", "i64", "int64"].map(|ty| {
+        let source = format!("fnc f({ty} a): {ty} {{ return a + 1; }}");
+        compile_int(&source, Emit::SystemVerilog).unwrap()
+    });
+    assert!(spellings.iter().all(|s| *s == spellings[0]));
+}
+
+#[test]
+fn a_literal_takes_the_type_its_context_needs() {
+    let u8 = |v| Value::Int(IntTy::unsigned(8), v);
+    for (body, expected) in [
+        ("return 200;", 200),
+        ("return 255 - 1 + 1;", 255),
+        ("return a + 1;", 11),
+        ("return 1 + a;", 11),
+        ("return 200 - (100 + a);", 90),
+        ("val u8 x = 200; return x + a;", 210),
+        ("val x: u8 = 200; return x + a;", 210),
+        ("const u8 x = 200; return x + a;", 210),
+        ("return twice(100);", 200),
+        ("return twice(x: 100);", 200),
+        ("return a > 9 ? 200 : a;", 200),
+        ("return a > 9 ? a : 200;", 10),
+        ("return if a > 99 then 1 elif 9 < a then 2 else 3 fi;", 2),
+        ("return 1 + if a == 10 then 4 else 5 fi;", 5),
+        ("return a + if a == 10 then 4 else 5 fi;", 14),
+        ("return (if a == 10 then val b = 1; 4 else 5 fi) + a;", 14),
+        ("if a > 9 { return 1; } return 2;", 1),
+        ("if 1 < 2 { return 1; } return 2;", 1),
+    ] {
+        let source =
+            format!("fnc twice(u8 x): u8 {{ return x + x; }} fnc f(u8 a): u8 {{ {body} }}");
+        assert_eq!(eval(&source, &[u8(10)]), Ok(u8(expected)), "{body}");
+    }
+    for (name, ty) in SIZED {
+        for (v, fits) in [
+            (ty.min() - 1, false),
+            (ty.min(), true),
+            (ty.max(), true),
+            (ty.max() + 1, false),
+        ] {
+            let source = format!("fnc f(): {name} {{ return {v}; }}");
+            if fits {
+                assert_eq!(eval(&source, &[]), Ok(Value::Int(ty, v)), "{source}");
+            } else {
+                assert_eq!(code(&source), "HDL_LITERAL_RANGE", "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_types_do_not_mix() {
+    for (expected, body) in [
+        ("HDL_MISMATCH", "return a + b;"),
+        ("HDL_MISMATCH", "return c ? a : b;"),
+        ("HDL_MISMATCH", "return a < b ? a : a;"),
+        ("HDL_MISMATCH", "return a == b ? a : a;"),
+        ("HDL_MISMATCH", "return id(a);"),
+        ("HDL_MISMATCH", "val u16 x = a; return a;"),
+        // Without a declared type, a variable set to a literal is an `int`.
+        ("HDL_MISMATCH", "val x = 1; return a + x;"),
+        ("HDL_MISMATCH", "const x = 1; return a + x;"),
+        ("HDL_MISMATCH", "return a + true;"),
+        ("HDL_MISMATCH", "return 1 + c;"),
+        ("HDL_MISMATCH", "return c == 1 ? a : a;"),
+        ("HDL_RETURN_TYPE", "return b;"),
+        ("HDL_RETURN_TYPE", "return 1 < 2;"),
+        ("HDL_LITERAL_RANGE", "return a + 256;"),
+        ("HDL_LITERAL_RANGE", "return a > 256 ? a : a;"),
+        ("HDL_LITERAL_RANGE", "return -1;"),
+        ("HDL_LITERAL_RANGE", "return c ? a : 256;"),
+        ("HDL_LITERAL_RANGE", "return 300 - 100;"),
+        ("HDL_LITERAL_RANGE", "val u8 x = 256; return a;"),
+        (
+            "HDL_LITERAL_RANGE",
+            "val x = 9223372036854775808; return a;",
+        ),
+        ("HDL_LITERAL_RANGE", "return 18446744073709551616;"),
+        ("HDL_CONSTANT_OVERFLOW", "return 200 + 100;"),
+        ("HDL_CONSTANT_OVERFLOW", "return 1 - 2;"),
+        ("HDL_CONSTANT_OVERFLOW", "const u8 x = 200; return x + 56;"),
+        ("HDL_IDENT", "val u16 u8 = 1; return a;"),
+    ] {
+        let source = format!(
+            "fnc id(u16 x): u16 {{ return x; }} fnc f(u8 a, i8 b, bool c): u8 {{ {body} }}"
+        );
+        assert_eq!(code(&source), expected, "{body}");
+    }
 }
 
 #[test]
 fn logic_short_circuits_past_a_fault() {
-    let max = [Value::Int(i64::MAX)];
+    let max = [Value::int(i64::MAX)];
     for (source, expected) in [
         ("a < 9 && a + 1 > 0", Ok(Value::Bool(false))),
         ("a > 9 && a + 1 > 0", Err(EvalError::Fault)),
@@ -166,7 +313,8 @@ fn unsupported_or_ill_typed_source_is_rejected() {
         ),
         ("HDL_DUPLICATE", "fnc f(int a, bool a): int { return 1; }"),
         ("HDL_TYPE", "fnc f(): void { return 7; }"),
-        ("HDL_TYPE", "fnc f(u8 a): int { return 1; }"),
+        ("HDL_TYPE", "fnc f(uint a): int { return 1; }"),
+        ("HDL_TYPE", "fnc f(u7 a): int { return 1; }"),
         ("HDL_RETURN_TYPE", "fnc f(): bool { return 1; }"),
         ("HDL_RETURN_TYPE", "fnc f(bool a): int { return a; }"),
         ("HDL_MISMATCH", "fnc f(int a): bool { return !a; }"),
@@ -249,12 +397,14 @@ fn a_fault_port_appears_only_where_arithmetic_can_overflow() {
     );
 }
 
-/// The profiles stay separate: neither one silently accepts the other's source.
+/// The profiles stay separate: neither one accepts all of the other's source.
 #[test]
 fn profiles_do_not_overlap() {
     let scalar = "fnc f(u8 a, u8 b): u8 { return a + b; }";
     compile(scalar, Emit::SystemVerilog).unwrap();
-    assert_eq!(code(scalar), "HDL_TYPE");
+    parse_int(scalar).unwrap();
+    assert_eq!(code("fnc f(u7 a): u7 { return a; }"), "HDL_TYPE");
+    assert_eq!(code("fnc f(u8 a): u8 { return a & 1; }"), "HDL_SYNTAX");
     let error = compile(CORE_TYPES, Emit::SystemVerilog).unwrap_err();
     assert_eq!(error.code, "HDL_TOKEN");
 }
@@ -277,15 +427,15 @@ fn conditional_forms_mean_the_same_thing() {
     for form in forms {
         let source = format!("fnc f(int a): int {{ {form} }}");
         for (a, expected) in [(10, 1), (9, 2), (6, 2), (5, 3), (-1, 3)] {
-            let got = eval(&source, &[Value::Int(a)]);
-            assert_eq!(got, Ok(Value::Int(expected)), "{form} at {a}");
+            let got = eval(&source, &[Value::int(a)]);
+            assert_eq!(got, Ok(Value::int(expected)), "{form} at {a}");
         }
     }
 }
 
 #[test]
 fn only_the_selected_arm_can_fault() {
-    let max = Value::Int(i64::MAX);
+    let max = Value::int(i64::MAX);
     for source in [
         "return c ? a + 1 : 0;",
         "return if c then a + 1 else 0 fi;",
@@ -295,7 +445,7 @@ fn only_the_selected_arm_can_fault() {
         let taken = eval(&source, &[max, Value::Bool(true)]);
         assert_eq!(taken, Err(EvalError::Fault), "{source}");
         let skipped = eval(&source, &[max, Value::Bool(false)]);
-        assert_eq!(skipped, Ok(Value::Int(0)), "{source}");
+        assert_eq!(skipped, Ok(Value::int(0)), "{source}");
     }
 }
 
@@ -319,8 +469,8 @@ fn calls_bind_arguments_and_propagate_faults() {
         // Callees may be declared after their callers.
         let f = format!("fnc f(int a, bool c): int {{ return {expr}; }}");
         for source in [format!("{HELPERS}{f}"), format!("{f}{HELPERS}")] {
-            let args = [Value::Int(i64::MAX), Value::Bool(true)];
-            assert_eq!(eval(&source, &args), expected.map(Value::Int), "{expr}");
+            let args = [Value::int(i64::MAX), Value::Bool(true)];
+            assert_eq!(eval(&source, &args), expected.map(Value::int), "{expr}");
         }
     }
 }
@@ -420,8 +570,8 @@ fn local_variables_bind_values_once_in_scope() {
     ] {
         let source = format!("fnc f(int a): int {{ {body} }}");
         assert_eq!(
-            eval(&source, &[Value::Int(5)]),
-            Ok(Value::Int(expected)),
+            eval(&source, &[Value::int(5)]),
+            Ok(Value::int(expected)),
             "{body}"
         );
     }
@@ -430,9 +580,9 @@ fn local_variables_bind_values_once_in_scope() {
 #[test]
 fn a_variable_is_evaluated_even_if_unused() {
     let source = "fnc f(int a, bool c): int { if c { val int x = a + 1; return 0; } return 1; }";
-    let run = |c| eval(source, &[Value::Int(i64::MAX), Value::Bool(c)]);
+    let run = |c| eval(source, &[Value::int(i64::MAX), Value::Bool(c)]);
     assert_eq!(run(true), Err(EvalError::Fault));
-    assert_eq!(run(false), Ok(Value::Int(1)));
+    assert_eq!(run(false), Ok(Value::int(1)));
 }
 
 #[test]

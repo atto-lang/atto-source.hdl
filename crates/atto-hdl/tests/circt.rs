@@ -383,6 +383,106 @@ fn int_profile_operators_are_proved_for_all_inputs() {
     println!("INT_PROFILE_PASS: {proofs} proofs; {refuted} mutants refuted");
 }
 
+/// The operators again, for every other width and sign.
+#[test]
+#[ignore = "needs circt-opt and yosys"]
+fn sized_integer_operators_are_proved_for_all_inputs() {
+    let dir = TempDir::new("sized-integers");
+    let (mut proofs, mut refuted) = (0, 0);
+    for bits in [8, 16, 32, 64] {
+        for sign in ["u", "i"] {
+            if (sign, bits) == ("i", 64) {
+                continue; // `int`, proved above
+            }
+            let signed = sign == "i";
+            let (top, low) = (bits - 1, bits - 2);
+            // Carry and borrow, or overflow by sign rules.
+            let defs = format!(
+                "wire [{top}:0] add = in_a + in_b, sub = in_a - in_b;
+                 wire add_f = {};
+                 wire sub_f = {};
+                 wire lt = {};",
+                if signed {
+                    format!("(in_a[{top}] == in_b[{top}]) & (add[{top}] != in_a[{top}])")
+                } else {
+                    "add < in_a".into()
+                },
+                if signed {
+                    format!("(in_a[{top}] != in_b[{top}]) & (sub[{top}] != in_a[{top}])")
+                } else {
+                    "in_a < in_b".into()
+                },
+                if signed {
+                    format!("{{~in_a[{top}], in_a[{low}:0]}} < {{~in_b[{top}], in_b[{low}:0]}}")
+                } else {
+                    "in_a < in_b".into()
+                },
+            );
+            let max = if signed {
+                format!("{{1'b0, {{{top}{{1'b1}}}}}}")
+            } else {
+                format!("{{{bits}{{1'b1}}}}")
+            };
+            let literal = (1u128 << (bits - signed as u32)) - 1;
+            let (is_max, at_max) = (format!("a == {literal}"), format!("in_a == {max}"));
+            let ty = format!("{sign}{bits}");
+            let cases = [
+                (ty.as_str(), "a + b", "add", Some("add_f")),
+                (&ty, "a - b", "sub", Some("sub_f")),
+                ("bool", "a < b", "lt", None),
+                ("bool", "a >= b", "~lt", None),
+                ("bool", &is_max, &at_max, None),
+            ];
+            for (returns, expr, value, fault) in cases {
+                let source = format!("fnc f({ty} a, {ty} b): {returns} {{ return {expr}; }}");
+                let range = if returns == "bool" {
+                    String::new()
+                } else {
+                    format!("[{top}:0] ")
+                };
+                let (port, body) = match fault {
+                    Some(f) => (", output out_fault", format!("assign out_fault = {f};")),
+                    None => ("", "wire out_fault = 1'b0;".into()),
+                };
+                let gold = format!(
+                    "module gold(input [{top}:0] in_a, input [{top}:0] in_b,
+                                 output {range}out_result{port});
+                     {defs}
+                     {body}
+                     assign out_result = out_fault ? 0 : ({value});
+                     endmodule\n"
+                );
+                let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
+                let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
+                for design in [&ours, &circt] {
+                    check_against_gold(&gold, design, "f", true, &dir.0);
+                    proofs += 1;
+                }
+                // Negative controls: the overflow check, and the order, of
+                // the other sign.
+                let wrong = match (expr, signed) {
+                    ("a + b", true) => ours.replace(
+                        &format!("(t_0[{bits}] ^ t_0[{top}])"),
+                        &format!("t_0[{bits}]"),
+                    ),
+                    ("a + b", false) => ours.replace(
+                        &format!("t_0[{bits}];"),
+                        &format!("t_0[{bits}] ^ t_0[{top}];"),
+                    ),
+                    ("a < b", true) => ours.replace("logic signed", "logic"),
+                    ("a < b", false) => ours.replace("logic [", "logic signed ["),
+                    _ => continue,
+                };
+                assert_ne!(ours, wrong, "{ours}");
+                check_against_gold(&gold, &wrong, "f", false, &dir.0);
+                refuted += 1;
+            }
+        }
+    }
+    assert_eq!((proofs, refuted), (70, 14));
+    println!("SIZED_INTEGER_PASS: {proofs} proofs; {refuted} mutants refuted");
+}
+
 /// Actors behave as specified on every input sequence of `STEPS` cycles.
 ///
 /// The reference never reuses a mailbox slot: it logs every accepted message
@@ -492,8 +592,8 @@ fn clocked_actors_match_the_specified_protocol() {
         ),
     ];
     let dir = TempDir::new("clocked-actors");
-    let check = |design: &str, capacity: usize, expect_equal: bool| {
-        let gold = GOLD.replace("CAP", &capacity.to_string());
+    let check = |gold: &str, design: &str, capacity: usize, expect_equal: bool| {
+        let gold = gold.replace("CAP", &capacity.to_string());
         std::fs::write(dir.0.join("gold.sv"), &gold).unwrap();
         std::fs::write(dir.0.join("design.sv"), design).unwrap();
         let script = format!(
@@ -516,16 +616,39 @@ fn clocked_actors_match_the_specified_protocol() {
         let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
         let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
         for design in [&ours, &circt] {
-            check(design, capacity, true);
+            check(GOLD, design, capacity, true);
             proofs += 1;
         }
         if capacity == 2 {
             for (what, from, to) in MUTANTS {
                 let wrong = ours.replace(from, to);
                 assert_ne!(ours, wrong, "{what}");
-                check(&wrong, capacity, false);
+                check(GOLD, &wrong, capacity, false);
             }
         }
+    }
+    // The same actor over `u8`, whose largest value is all ones.
+    let mut gold = GOLD.to_string();
+    for (from, to) in [
+        ("{1'b0, {63{1'b1}}}", "8'hff"),
+        ("[63:0]", "[7:0]"),
+        ("[64:0]", "[8:0]"),
+        ("mail[64]", "mail[8]"),
+        ("64'd0", "8'd0"),
+        ("[67:0]", "[11:0]"),
+        ("[66:3]", "[10:3]"),
+        ("[67]", "[11]"),
+    ] {
+        assert!(gold.contains(from), "{from}");
+        gold = gold.replace(from, to);
+    }
+    let source = SOURCE.replace("int ", "u8 ").replace("<int>", "<u8>");
+    let source = source.replace("CAP", "2");
+    let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
+    let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
+    for design in [&ours, &circt] {
+        check(&gold, design, 2, true);
+        proofs += 1;
     }
     println!(
         "CLOCKED_ACTOR_PASS: {proofs} proofs of {STEPS} cycles; {} mutants refuted",

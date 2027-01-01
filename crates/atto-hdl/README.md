@@ -36,16 +36,22 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 ### The `int` profile
 
 `--profile=int` compiles a file of one or more functions over `int` (signed
-64-bit; `i64` and `int64` are the same type) and `bool` (one bit), such as
+64-bit; `i64` and `int64` are the same type), `i8`, `i16`, `i32`, `u8`, `u16`,
+`u32`, `u64` and `bool` (one bit), such as
 [`core/types.atto`](../../core/types.atto). Each `fnc` becomes one module.
 
 * `+`, `-` and unary `-` are checked. A module that can overflow gets an
   `out_fault` port; on a fault `out_result` is 0. Constants are computed at
   compile time, so a constant overflow is a compile error.
+* Each integer type has its own range, and a result outside it is a fault.
+  Types do not mix: both operands must have the same type, and there is no
+  conversion yet. A literal takes the type its context needs and must fit it,
+  as must every step of arithmetic on literals: `300 - 100` is not a `u8`.
+  Without such a context, as in `val x = 1`, a literal is an `int`.
 * `&&`/`and` and `||`/`or` short-circuit: a fault on the right counts only if
   the right side is reached.
 * `==` and `!=` compare two values of the same type; `<`, `<=`, `>` and `>=`
-  compare `int`. There is no truthiness and comparisons do not chain. `^^` and
+  compare integers. There is no truthiness and comparisons do not chain. `^^` and
   `xor` are boolean exclusive or, and bind tighter than `&&`.
 * Conditional values are `if c then a elif d then b else e fi` (also `ifnot`
   and `unless`) and `c ? a : b`. Early returns may be written `if c do return
@@ -61,7 +67,7 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
   count as one yet. Shadowing is an error, and variables end with their block
   or arm. Statements and arms nest or follow each other at most 64 deep.
-* Not supported yet: mutable variables, imports, multiplication and division.
+* Not supported yet: `uint`, mutable variables, imports, multiplication and division.
 
 ### Clocked actors
 
@@ -104,10 +110,10 @@ end
   statement conditional, every arm must return; an assignment cannot fall
   through past `fi`.
 * `define serial unary actor` and a `receives Add` clause are accepted.
-* Messages are classes that implement `UnaryRequest<int>` or
-  `UnaryRequest<bool>`. Fields are `int` or `bool`.
-* Not supported yet: sending to other actors, one-way messages, turns of
-  several cycles, and integers of other widths.
+* Messages are classes that implement `UnaryRequest<T>`. `T` and the fields are
+  any of the types above.
+* Not supported yet: sending to other actors, one-way messages, and
+  turns of several cycles.
 
 ## Evidence
 

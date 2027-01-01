@@ -1,29 +1,86 @@
 //! Typed IR for the `int` profile: files of functions over `int` and `bool`.
 //!
-//! `int` is a signed 64-bit value and `bool` is one bit; neither converts to
-//! the other. As in [`crate::hir`], only a front end in this crate can build a
-//! [`Library`], so back ends never see an unchecked program.
+//! Integers have a fixed width and range: `int` is signed 64-bit, and `i8` to
+//! `i32` and `u8` to `u64` are types of their own. `bool` is one bit. No type
+//! converts to another. As in [`crate::hir`], only a front end in this crate
+//! can build a [`Library`], so back ends never see an unchecked program.
 
 pub use crate::hir::EvalError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntTy {
+    pub signed: bool,
+    pub bits: u32,
+}
+
+impl IntTy {
+    pub const INT: IntTy = IntTy::signed(64);
+    /// A literal whose context has not given it a type yet. It is wide enough
+    /// for every literal, and the front end replaces it in every program.
+    pub(crate) const LITERAL: IntTy = IntTy::signed(100);
+
+    pub const fn signed(bits: u32) -> Self {
+        IntTy { signed: true, bits }
+    }
+    pub const fn unsigned(bits: u32) -> Self {
+        IntTy {
+            signed: false,
+            bits,
+        }
+    }
+    pub const fn min(self) -> i128 {
+        if self.signed {
+            -(1 << (self.bits - 1))
+        } else {
+            0
+        }
+    }
+    pub const fn max(self) -> i128 {
+        (1 << (self.bits - self.signed as u32)) - 1
+    }
+    pub fn contains(self, v: i128) -> bool {
+        (self.min()..=self.max()).contains(&v)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
-    Int,
+    Int(IntTy),
     Bool,
+}
+
+impl Ty {
+    pub const INT: Ty = Ty::Int(IntTy::INT);
+    pub(crate) const LITERAL: Ty = Ty::Int(IntTy::LITERAL);
+
+    pub fn zero(self) -> Value {
+        match self {
+            Ty::Int(ty) => Value::Int(ty, 0),
+            Ty::Bool => Value::Bool(false),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
-    Int(i64),
+    Int(IntTy, i128),
     Bool(bool),
 }
 
 impl Value {
+    /// A value of type `int`.
+    pub fn int(v: i64) -> Self {
+        Value::Int(IntTy::INT, v.into())
+    }
     pub fn ty(self) -> Ty {
         match self {
-            Value::Int(_) => Ty::Int,
+            Value::Int(ty, _) => Ty::Int(ty),
             Value::Bool(_) => Ty::Bool,
         }
+    }
+    /// Whether this is a value of type `ty`, within its range.
+    fn fits(self, ty: Ty) -> bool {
+        self.ty() == ty && !matches!(self, Value::Int(ty, v) if !ty.contains(v))
     }
 }
 
@@ -35,11 +92,13 @@ pub enum ArithOp {
 }
 
 impl ArithOp {
-    pub fn apply(self, a: i64, b: i64) -> Option<i64> {
-        match self {
-            ArithOp::Add => a.checked_add(b),
-            ArithOp::Sub => a.checked_sub(b),
-        }
+    /// The result for operands in the range of `ty`, if it is in range too.
+    pub fn apply(self, ty: IntTy, a: i128, b: i128) -> Option<i128> {
+        let exact = match self {
+            ArithOp::Add => a + b,
+            ArithOp::Sub => a - b,
+        };
+        ty.contains(exact).then_some(exact)
     }
 }
 
@@ -66,13 +125,14 @@ pub enum Expr {
         ty: Ty,
     },
     Const(Value),
-    /// Both operands are `int`.
+    /// Both operands are of type `ty`.
     Arith {
         op: ArithOp,
+        ty: IntTy,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
-    /// Both operands have the same type, and orderings are on `int` only.
+    /// Both operands have the same type, and orderings are on integers only.
     Compare {
         op: CmpOp,
         lhs: Box<Expr>,
@@ -118,7 +178,7 @@ impl Expr {
         match self {
             Expr::Input { ty, .. } | Expr::Local { ty, .. } => *ty,
             Expr::Const(v) => v.ty(),
-            Expr::Arith { .. } => Ty::Int,
+            Expr::Arith { ty, .. } => Ty::Int(*ty),
             Expr::Compare { .. } | Expr::Logic { .. } | Expr::Not(_) => Ty::Bool,
             Expr::If { yes, .. } => yes.ty(),
             Expr::Call { ty, .. } => *ty,
@@ -409,8 +469,8 @@ impl Library {
         let actor = self.actor(actor)?;
         let params = actor.turn_inputs();
         let given: Vec<Value> = message.iter().chain(state).copied().collect();
-        let types = params.iter().map(|p| p.ty);
-        if message.len() != actor.message.len() || !types.eq(given.iter().map(|v| v.ty())) {
+        let fits = params.iter().zip(&given).all(|(p, v)| v.fits(p.ty));
+        if message.len() != actor.message.len() || given.len() != params.len() || !fits {
             return Some(Err(EvalError::BadInput));
         }
         let names = params.iter().map(|p| p.name.as_str());
@@ -457,7 +517,7 @@ impl Library {
 
     fn call(&self, f: &Function, args: &[Value]) -> Result<Value, EvalError> {
         let types = f.params.iter().map(|p| p.ty);
-        if !types.eq(args.iter().map(|a| a.ty())) {
+        if f.params.len() != args.len() || !types.zip(args).all(|(ty, a)| a.fits(ty)) {
             return Err(EvalError::BadInput);
         }
         let names = f.params.iter().map(|p| p.name.as_str());
@@ -471,12 +531,12 @@ impl Library {
 
     fn eval(&self, e: &Expr, env: Env) -> Result<Value, EvalError> {
         let int = |e: &Expr| match self.eval(e, env)? {
-            Value::Int(v) => Ok(v),
+            Value::Int(_, v) => Ok(v),
             Value::Bool(_) => unreachable!("admitted int operand"),
         };
         let boolean = |e: &Expr| match self.eval(e, env)? {
             Value::Bool(v) => Ok(v),
-            Value::Int(_) => unreachable!("admitted bool operand"),
+            Value::Int(..) => unreachable!("admitted bool operand"),
         };
         Ok(match e {
             Expr::Input { name, .. } | Expr::Local { name, .. } => env.get(name),
@@ -493,14 +553,14 @@ impl Library {
                 self.eval(body, env)?
             }
             Expr::Const(v) => *v,
-            Expr::Arith { op, lhs, rhs } => {
+            Expr::Arith { op, ty, lhs, rhs } => {
                 let (a, b) = (int(lhs)?, int(rhs)?);
-                Value::Int(op.apply(a, b).ok_or(EvalError::Fault)?)
+                Value::Int(*ty, op.apply(*ty, a, b).ok_or(EvalError::Fault)?)
             }
             Expr::Compare { op, lhs, rhs } => {
                 let (a, b) = match lhs.ty() {
-                    Ty::Int => (int(lhs)?, int(rhs)?),
-                    Ty::Bool => (boolean(lhs)? as i64, boolean(rhs)? as i64),
+                    Ty::Int(_) => (int(lhs)?, int(rhs)?),
+                    Ty::Bool => (boolean(lhs)?.into(), boolean(rhs)?.into()),
                 };
                 Value::Bool(match op {
                     CmpOp::Eq => a == b,
