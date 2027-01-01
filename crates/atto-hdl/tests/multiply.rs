@@ -6,9 +6,7 @@
 //! cargo test --test multiply -- --ignored --nocapture
 //! ```
 //!
-//! Every pair of 8- and 16-bit values is checked. That is out of reach for
-//! 32 bits, which get random pairs and pairs next to the overflow limit;
-//! `circt.rs` proves their overflow check for all inputs.
+//! Every pair of values is checked, for every type that can be multiplied.
 
 use atto_hdl::{compile_int, Emit};
 use std::path::{Path, PathBuf};
@@ -38,6 +36,7 @@ const CHECK: &str = r#"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+TYPES
 using Limits = std::numeric_limits<T>;
 static Vores_f top;
 static uint64_t pairs = 0;
@@ -45,7 +44,7 @@ static void check(T a, T b) {
     top.in_a = (U)a;
     top.in_b = (U)b;
     top.eval();
-    const __int128 exact = (__int128)a * b;
+    const int64_t exact = (int64_t)a * b;
     const bool fault = exact < Limits::min() || exact > Limits::max();
     const U expected = fault ? 0 : (U)exact;
     if ((bool)top.out_fault != fault || (U)top.out_result != expected) {
@@ -56,24 +55,8 @@ static void check(T a, T b) {
 }
 int main(int, char **argv) {
     const int64_t part = atoi(argv[1]), parts = atoi(argv[2]);
-    if (BITS <= 16) {
-        for (int64_t a = (int64_t)Limits::min() + part; a <= Limits::max(); a += parts)
-            for (int64_t b = Limits::min(); b <= Limits::max(); b++) check((T)a, (T)b);
-    } else {
-        uint64_t s = 0x9e3779b97f4a7c15u * (part + 1);
-        for (int64_t k = 0; k < 20000000; k++) {
-            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-            // Operands of every size, so that many products fit.
-            const T a = (T)((T)(s >> 32) >> (s & 31)), b = (T)((T)s >> (s >> 27 & 31));
-            check(a, b);
-            if (a == 0) continue;
-            const __int128 limit = s >> 5 & 1 ? Limits::max() : Limits::min();
-            for (int d = -1; d <= 1; d++) {
-                const __int128 near = limit / a + d;
-                if (near >= Limits::min() && near <= Limits::max()) check(a, (T)near);
-            }
-        }
-    }
+    for (int64_t a = (int64_t)Limits::min() + part; a <= Limits::max(); a += parts)
+        for (int64_t b = Limits::min(); b <= Limits::max(); b++) check((T)a, (T)b);
     printf("CHECKED %llu\n", (unsigned long long)pairs);
 }
 "#;
@@ -83,12 +66,10 @@ int main(int, char **argv) {
 fn check(rtl: &str, signed: bool, bits: u32, dir: &Path) -> Option<u64> {
     std::fs::create_dir(dir).unwrap();
     std::fs::write(dir.join("design.sv"), rtl).unwrap();
-    std::fs::write(dir.join("check.cpp"), CHECK).unwrap();
     let host = format!("uint{bits}_t");
-    let flags = format!(
-        "-O3 -DBITS={bits} -DU={host} -DT={}",
-        if signed { &host[1..] } else { &host }
-    );
+    let value = if signed { &host[1..] } else { &host };
+    let types = format!("using T = {value};\nusing U = {host};");
+    std::fs::write(dir.join("check.cpp"), CHECK.replace("TYPES", &types)).unwrap();
     let args = [
         "--cc",
         "--exe",
@@ -102,7 +83,7 @@ fn check(rtl: &str, signed: bool, bits: u32, dir: &Path) -> Option<u64> {
         "-o",
         "check",
         "-CFLAGS",
-        &flags,
+        "-O3",
         "design.sv",
         "check.cpp",
     ];
@@ -135,7 +116,7 @@ fn products_match_exact_arithmetic() {
     std::fs::create_dir(&root).expect("fresh temporary directory");
     let root = TempDir(root);
     let (mut designs, mut refuted) = (0, 0);
-    for bits in [8, 16, 32] {
+    for bits in [8, 16] {
         for signed in [false, true] {
             let ty = format!("{}{bits}", if signed { "i" } else { "u" });
             let source = format!("fnc f({ty} a, {ty} b): {ty} {{ return a * b; }}");
@@ -150,12 +131,7 @@ fn products_match_exact_arithmetic() {
                 let start = std::time::Instant::now();
                 let checked = check(rtl, signed, bits, &root.0.join(format!("{ty}-{via}")));
                 let checked = checked.unwrap_or_else(|| panic!("{ty} is wrong:\n{rtl}"));
-                let all = 1u64 << (2 * bits.min(16));
-                assert!(if bits <= 16 {
-                    checked == all
-                } else {
-                    checked > 50_000_000
-                });
+                assert_eq!(checked, 1 << (2 * bits), "every pair once");
                 println!(
                     "{ty} through {via}: {checked} pairs, {:.1}s",
                     start.elapsed().as_secs_f32()

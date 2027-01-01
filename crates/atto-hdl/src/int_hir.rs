@@ -84,9 +84,9 @@ impl Value {
     }
 }
 
-/// A multiplication takes one clock cycle with the rest of its turn, which is
-/// too slow for 64-bit types.
-pub const MAX_MULTIPLY_BITS: u32 = 32;
+/// A multiplication takes one clock cycle with the rest of its turn. On an ECP5
+/// that allows about 90 MHz for 16 bits, but only about 60 MHz for 32.
+pub const MAX_MULTIPLY_BITS: u32 = 16;
 
 /// Checked arithmetic: overflow is a fault, never a wrapped value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

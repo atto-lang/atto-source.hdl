@@ -164,14 +164,7 @@ fn designs() -> Vec<Design> {
         });
     }
     let product = "mail.value.a * mail.value.b";
-    for (ty, floor_mhz) in [
-        ("u8", 1.0),
-        ("i8", 1.0),
-        ("u16", 1.0),
-        ("i16", 1.0),
-        ("u32", 1.0),
-        ("i32", 1.0),
-    ] {
+    for (ty, floor_mhz) in [("u8", 85.0), ("i8", 70.0), ("u16", 71.0), ("i16", 72.0)] {
         for (backend, via) in [(Emit::SystemVerilog, "sv"), (Emit::Mlir, "circt")] {
             all.push(Design {
                 label: format!("{ty} multiplication ({via})"),
@@ -183,16 +176,14 @@ fn designs() -> Vec<Design> {
             });
         }
     }
-    for ty in ["i16", "i32"] {
-        all.push(Design {
-            label: format!("{ty} multiplication and addition"),
-            module: "ores_Scaler",
-            source: scaler(ty, &format!("s.last + {product}")),
-            backend: Emit::SystemVerilog,
-            floor_mhz: 1.0,
-            simulate: None,
-        });
-    }
+    all.push(Design {
+        label: "i16 multiplication and addition".into(),
+        module: "ores_Scaler",
+        source: scaler("i16", &format!("s.last + {product}")),
+        backend: Emit::SystemVerilog,
+        floor_mhz: 70.0,
+        simulate: None,
+    });
     all
 }
 

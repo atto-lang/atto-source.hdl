@@ -40,9 +40,12 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 `u32`, `u64` (also `uint`) and `bool` (one bit), such as
 [`core/types.atto`](../../core/types.atto). Each `fnc` becomes one module.
 
-* `+`, `-` and unary `-` are checked. A module that can overflow gets an
+* `+`, `-`, `*` and unary `-` are checked. A module that can overflow gets an
   `out_fault` port; on a fault `out_result` is 0. Constants are computed at
   compile time, so a constant overflow is a compile error.
+* `*` works on the 8- and 16-bit types. On wider types, including `int`, it is the
+  error `HDL_MULTIPLY_WIDTH` unless both sides are constants, because a product
+  that wide is too slow for one clock cycle.
 * The longer spellings `int8` to `int64`, `uint8` to `uint64` and `boolean` name
   the same types.
 * Each integer type has its own range, and a result outside it is a fault.
@@ -69,7 +72,8 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
   count as one yet. Shadowing is an error, and variables end with their block
   or arm. Statements and arms nest or follow each other at most 64 deep.
-* Not supported yet: mutable variables, imports, multiplication and division.
+* Not supported yet: mutable variables, imports, division, and multiplication of
+  32- and 64-bit types.
 
 ### Clocked actors
 
@@ -172,7 +176,13 @@ define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());
 
 * `tests/int_profile.rs` checks the `int` profile's semantics and rejections.
   `tests/circt.rs` proves `core/types.atto` and every operator, for all
-  inputs and through both back ends, against Verilog written by hand.
+  inputs and through both back ends, against Verilog written by hand. For `*`
+  that covers the overflow check and the result's width, and trusts Yosys for
+  the product itself.
+
+* `tests/multiply.rs` runs in the `multiply` CI job and checks the products. It
+  compiles the generated Verilog of both back ends with Verilator and compares
+  it with exact arithmetic on every pair of values.
 
 * `tests/clocked_actor.rs` and `tests/actor_pipeline.rs` check what one turn does
   and what is rejected. `tests/circt.rs` proves actors and two-stage pipelines on
@@ -206,12 +216,22 @@ Speeds are the tool's estimates for paths between registers.
 | Eight `int` additions | 1186 | 1157 | 44 to 45 |
 | One `int` addition, mailbox of 16 | 1164 | 1160 | 118 to 127 |
 | One `int` addition, mailbox of 64 | 4371 | 4234 | 100 to 109 |
+| One `u8` multiplication | 95 | 45 | 107 to 111 |
+| One `i8` multiplication | 48 | 45 | 92 to 105 |
+| One `u16` multiplication | 67 | 85 | 89 to 105 |
+| One `i16` multiplication | 87 | 85 | 90 to 93 |
+| One `i16` multiplication and one addition | 152 | 101 | 88 to 90 |
 
 * Each further checked 64-bit addition in a turn adds a little over 2 ns.
 * Each addition after the first also adds a 64-bit message field here, and so
   two more 64-bit mailbox registers.
 * A large mailbox is the limit in both size and speed: from 16 messages up, its
   slowest path has less logic than one addition and is mostly wiring.
+* Each multiplication above also uses one of the chip's 28 multiplier blocks. The
+  block takes about the same time whatever the width, so 8 bits are not much
+  faster than 16.
+* A 32-bit multiplication needs four blocks and reached only 56 to 64 MHz, which
+  is why it is rejected until a turn can take several cycles.
 * CI fails if a design falls below about 80% of these speeds.
 
 ## Toward the canonical front end

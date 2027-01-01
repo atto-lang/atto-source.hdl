@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 
 assert(process.argv[2],'generated RTL path required');
 const design=resolve(process.argv[2]),type=process.argv[3];
-assert.match(type,/^[iu](8|16|32)$/);
+assert.match(type,/^[iu](8|16)$/);
 const bits=Number(type.slice(1)),signed=type[0]==='i';
 const MIN=signed?-(1n<<BigInt(bits-1)):0n,MAX=(1n<<BigInt(bits-signed))-1n;
 const fits=v=>v>=MIN&&v<=MAX;

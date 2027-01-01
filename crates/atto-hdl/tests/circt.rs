@@ -537,7 +537,7 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
             }
         }
     }
-    assert_eq!((proofs, refuted), (82, 20));
+    assert_eq!((proofs, refuted), (78, 18));
     println!("SIZED_INTEGER_PASS: {proofs} proofs; {refuted} mutants refuted");
 }
 
