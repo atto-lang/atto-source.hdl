@@ -106,7 +106,9 @@ fn check_sequences(check: &str, design: &str, steps: usize, holds: bool, what: &
          sat {} -prove-asserts -seq {steps} -show-inputs check",
         if holds { "-verify" } else { "-falsify" }
     );
+    let start = std::time::Instant::now();
     let (ok, stdout, stderr) = run("yosys", &["-Q", "-T", "-p", &script], dir);
+    println!("{what}: {:.1}s", start.elapsed().as_secs_f32());
     let wanted = if holds { PROVED } else { REFUTED };
     let found = stdout.lines().filter(|l| l.trim() == wanted).count();
     assert!(
@@ -672,61 +674,67 @@ fn clocked_actors_match_the_specified_protocol() {
 #[test]
 #[ignore = "needs circt-opt and yosys"]
 fn pipelines_deliver_every_message_in_order() {
+    // One-bit data keeps the proof small: order and loss do not depend on the
+    // width, and other proofs cover arithmetic. `bad` makes an addition overflow,
+    // in the second stage only after it has changed its state.
     const SOURCE: &str = "
-        define class Item implements OneWayMessage as val u8 x; end
-        define class Pair implements OneWayMessage as val u8 x; val bool big; end
+        define class Item implements OneWayMessage as
+          val bool a; val bool bad_0; val bool bad_1; val bool keep;
+        end
+        define class Pair implements OneWayMessage as val bool a; val bool bad; val bool keep; end
+        define class Out implements OneWayMessage as val bool old; val bool a; end
+        fnc check(bool bad): u8 { return (if bad then 255 else 0 fi) + 1; }
         #[mailbox_capacity(CAP)]
         define serial actor First receives Item emits Pair as
           receive(ActorMail<Item> mail): void ::
-            emit(Pair(x: mail.value.x + 1, big: mail.value.x > 9));
+            val checked = check(mail.value.bad_0);
+            emit(Pair(!mail.value.a, keep: mail.value.keep, bad: mail.value.bad_1));
           end
         end
         #[mailbox_capacity(CAP)]
-        define serial actor Second receives Pair emits Item as
-          state { let u8 last: 7 }
+        define serial actor Second receives Pair emits Out as
+          state { let bool last: true }
           receive(ActorMail<Pair> mail): void ::
             val old = self.handle_state(critical-write |s| -> {
               val old = s.last;
-              s.last = mail.value.x;
+              s.last = mail.value.a;
               return old;
             });
-            if mail.value.big { emit(Item(old + mail.value.x)); }
+            val checked = check(mail.value.bad);
+            if mail.value.keep { emit(Out(old, mail.value.a)); }
           end
         end
         const both = Actor.pipe(First(), Second());";
     const CHECK: &str = "
         // Starts with a reset; more resets may follow at any time.
-        module check(input clk, input again, input in_valid, input [7:0] in_x,
+        module check(input clk, input again, input in_valid, input in_a, input in_bad_0,
+                     input in_bad_1, input in_keep,
                      input out_ready, input restart_0, input restart_1);
           reg started = 0;
           always @(posedge clk) started <= 1;
           wire rst = again | ~started;
           wire in_ready, out_valid, fault_0, fault_1;
-          wire [7:0] out_x;
-          ores_both d(.clk(clk), .rst(rst), .in_valid(in_valid), .in_x(in_x), .in_ready(in_ready),
-                      .out_valid(out_valid), .out_x(out_x), .out_ready(out_ready),
-                      .fault_0(fault_0), .restart_0(restart_0),
+          wire [1:0] out_x;
+          ores_both d(.clk(clk), .rst(rst), .in_valid(in_valid), .in_a(in_a), .in_bad_0(in_bad_0),
+                      .in_bad_1(in_bad_1), .in_keep(in_keep), .in_ready(in_ready),
+                      .out_valid(out_valid), .out_old(out_x[1]), .out_a(out_x[0]),
+                      .out_ready(out_ready), .fault_0(fault_0), .restart_0(restart_0),
                       .fault_1(fault_1), .restart_1(restart_1));
           // Expected messages. At most 6 are inside the pipeline at once.
-          reg [7:0] log [0:7];
+          reg [1:0] log [0:7];
           reg [2:0] expected, taken;
-          reg [7:0] last;
+          reg last;
           // Failures that must happen, and those seen.
           reg [2:0] must_0, must_1, seen_0, seen_1;
           reg was_0, was_1;
           // One message through both stages.
           wire accept = in_valid & in_ready;
-          wire fails_0 = &in_x;
-          wire big = |in_x[7:4] | (in_x[3] & (in_x[2] | in_x[1]));
-          wire [7:0] y = in_x + 8'd1;
-          wire [8:0] sum = {1'b0, last} + {1'b0, y};
-          wire fails_1 = big & sum[8];
           wire [2:0] now_0 = seen_0 + (fault_0 & ~was_0);
           wire [2:0] now_1 = seen_1 + (fault_1 & ~was_1);
           // Cycles in a row with nothing in the way.
           reg [4:0] idle;
           reg waiting;
-          reg [7:0] waiting_x;
+          reg [1:0] waiting_x;
           always @(posedge clk) begin
             was_0 <= fault_0; was_1 <= fault_1; seen_0 <= now_0; seen_1 <= now_1;
             waiting <= out_valid & ~out_ready; waiting_x <= out_x;
@@ -734,15 +742,18 @@ fn pipelines_deliver_every_message_in_order() {
             else if (idle != DRAIN) idle <= idle + 5'd1;
             if (out_valid & out_ready) taken <= taken + 3'd1;
             if (accept) begin
-              if (fails_0) must_0 <= must_0 + 3'd1;
-              else if (fails_1) must_1 <= must_1 + 3'd1;
+              if (in_bad_0) must_0 <= must_0 + 3'd1;
+              else if (in_bad_1) must_1 <= must_1 + 3'd1;
               else begin
-                last <= y;
-                if (big) begin log[expected] <= sum[7:0]; expected <= expected + 3'd1; end
+                last <= ~in_a;
+                if (in_keep) begin
+                  log[expected] <= {last, ~in_a};
+                  expected <= expected + 3'd1;
+                end
               end
             end
             if (rst) begin
-              expected <= 0; taken <= 0; last <= 7; idle <= 0; waiting <= 0; waiting_x <= 0;
+              expected <= 0; taken <= 0; last <= 1; idle <= 0; waiting <= 0; waiting_x <= 0;
               must_0 <= 0; must_1 <= 0; seen_0 <= 0; seen_1 <= 0; was_0 <= 0; was_1 <= 0;
             end
           end
@@ -783,14 +794,14 @@ fn pipelines_deliver_every_message_in_order() {
         ),
         (
             "loses its place in the queue",
-            "else if (run) mail_0_x <= mail_1_x;",
+            "else if (run) mail_0_a <= mail_1_a;",
             "",
         ),
         ("accepts when full", "count != 2'd2", "1'b1"),
         (
             "connects the wrong field",
-            ".in_big(link_1_big)",
-            ".in_big(1'b1)",
+            ".in_keep(link_1_keep)",
+            ".in_keep(1'b1)",
         ),
         (
             "never restarts a stage",
