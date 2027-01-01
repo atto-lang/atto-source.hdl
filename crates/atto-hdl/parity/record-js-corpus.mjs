@@ -50,7 +50,7 @@ try {
   const ops = ['+', '-', '&', '|', '^^'];
   for (const w of [1, 2, 7, 8, 16, 31, 32, 63, 64]) {
     for (const op of ops) extra.push(`fnc f(u${w} a,u${w} b):u${w} { return a ${op} b; }`);
-    extra.push(`fnc f(u${w} a,u${w} b):u${w} { return Integer.bitXor(a,b); }`);
+    extra.push(`fnc f(u${w} a,u${w} b):u${w} { return Integer.bit_xor(a,b); }`);
     for (const op of ['add', 'sub']) extra.push(`fnc f(u${w} a,u${w} b):u${w} { return wrapping_${op}(a, b); }`);
     extra.push(`fnc f(u${w} a,u${w} b):u${w} { return if a - b eq 1 then a + b else wrapping_sub(b, a) fi; }`);
     extra.push(`fnc f(u${w} a,u${w} b):u${w} { return if a eq b then a & b else if b eq 1 then b else a - b fi fi | b + 1; }`);

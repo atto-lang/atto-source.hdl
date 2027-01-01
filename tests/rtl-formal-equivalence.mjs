@@ -18,7 +18,7 @@ const operations=[
   {name:'and',source:'a & b',rtl:'&'},
   {name:'or',source:'a | b',rtl:'|'},
   {name:'infix-bitxor',source:'a ^^ b',rtl:'^'},
-  {name:'named-bitxor',source:'Integer.bitXor(a,b)',rtl:'^'}
+  {name:'named-bitxor',source:'Integer.bit_xor(a,b)',rtl:'^'}
 ];
 const dir=mkdtempSync(join(tmpdir(),'atto-hdl-formal-'));
 const design=join(dir,'design.sv'),spec=join(dir,'spec.sv');

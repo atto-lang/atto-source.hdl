@@ -18,12 +18,12 @@ test('canonical .atto sample emits byte-exact pinned RTL and preserves legacy so
 
 test('named integer XOR lowers to hardware XOR across fixed widths',()=>{
   for(const width of [1,8,16,32,64]){
-    const {program,systemVerilog}=compileSource(src('Integer.bitXor(a,b)','u'+width));
+    const {program,systemVerilog}=compileSource(src('Integer.bit_xor(a,b)','u'+width));
     assert.match(systemVerilog,/assign out_result = \(in_a \^ in_b\);/);
     const mask=(1n<<BigInt(width))-1n;
     for(const [a,b] of [[0n,0n],[mask,mask],[mask,1n],[mask,mask>>1n]])
       assert.equal(evaluateReference(program,{a,b}),a^b);
-    const nested=parseHardwareSource(src('Integer.bitXor(a,Integer.bitXor(b,a))','u'+width));
+    const nested=parseHardwareSource(src('Integer.bit_xor(a,Integer.bit_xor(b,a))','u'+width));
     assert.equal(evaluateReference(nested,{a:mask,b:1n}),1n);
   }
 });
@@ -31,7 +31,7 @@ test('named integer XOR lowers to hardware XOR across fixed widths',()=>{
 test('removed punctuation fails closed, including nested expressions',()=>{
   for(const op of ['^','%']){
     for(const expr of ['a '+op+' b','(a '+op+' b) & a',
-                       'Integer.bitXor(a,b) '+op+' a'])
+                       'Integer.bit_xor(a,b) '+op+' a'])
       assert.throws(()=>compileSource(src(expr)),rejects('HDL_REMOVED_OPERATOR'),expr);
   }
   let err;
@@ -41,28 +41,28 @@ test('removed punctuation fails closed, including nested expressions',()=>{
 });
 
 test('intrinsic namespace, arity, and width are explicitly checked',()=>{
-  for(const expr of ['Integer.rem(a,b)','Integer.bitAnd(a,b)','Integer.bitxor(a,b)'])
+  for(const expr of ['Integer.rem(a,b)','Integer.bit_and(a,b)','Integer.bitxor(a,b)'])
     assert.throws(()=>compileSource(src(expr)),rejects('HDL_INTRINSIC'));
-  for(const expr of ['Integer.bitXor(a)','Integer.bitXor(a,b,a)',
-                      'Integer.bitXor(a,b); return a'])
+  for(const expr of ['Integer.bit_xor(a)','Integer.bit_xor(a,b,a)',
+                      'Integer.bit_xor(a,b); return a'])
     assert.throws(()=>compileSource(src(expr)),rejects('HDL_SYNTAX'));
   assert.throws(()=>compileSource(
-    'fnc f(u8 a,u16 b):u8 { return Integer.bitXor(a,b); }'
+    'fnc f(u8 a,u16 b):u8 { return Integer.bit_xor(a,b); }'
   ),rejects('HDL_MISMATCH'));
   assert.throws(()=>compileSource(
-    'fnc f(u8 Integer,u8 b):u8 { return Integer.bitXor(Integer,b); }'
+    'fnc f(u8 Integer,u8 b):u8 { return Integer.bit_xor(Integer,b); }'
   ),rejects('HDL_RESERVED'));
 });
 
 test('removed punctuation inside comments does not change admission',()=>{
-  const source='fnc f(u8 a,u8 b):u8 { /* ^ ^^ % */ return Integer.bitXor(a,b); }';
+  const source='fnc f(u8 a,u8 b):u8 { /* ^ ^^ % */ return Integer.bit_xor(a,b); }';
   const program=parseHardwareSource(source);
   assert.match(emitSystemVerilog(program),/in_a \^ in_b/);
   assert.equal(evaluateReference(program,{a:5n,b:3n}),6n);
 });
 
 test('current bitwise syntax preserves typed unsigned hardware semantics',()=>{
-  for(const [expr,value] of [['a & b',0n],['a | b',7n],['a ^^ b',7n],['Integer.bitXor(a,b) & a',2n]])
+  for(const [expr,value] of [['a & b',0n],['a | b',7n],['a ^^ b',7n],['Integer.bit_xor(a,b) & a',2n]])
     assert.equal(evaluateReference(compileSource(src(expr)).program,{a:2n,b:5n}),value);
   const source='fnc f(u8 a,u8 b):u8 { /* a | b and a & b */ return a+b; }';
   assert.equal(evaluateReference(compileSource(source).program,{a:2n,b:5n}),7n);
@@ -70,7 +70,7 @@ test('current bitwise syntax preserves typed unsigned hardware semantics',()=>{
 
 test('statement caret return and infix double caret map to identical frozen RTL ASTs',()=>{
   for(const width of ['u1','u8','u16','u32','u64']){
-    const named=compileSource(src('Integer.bitXor(a,b)',width));
+    const named=compileSource(src('Integer.bit_xor(a,b)',width));
     const infix=compileSource(src('a ^^ b',width));
     const caret=compileSource(src('a ^^ b',width).replace('return ','^ '));
     assert.deepEqual(infix.program,named.program);

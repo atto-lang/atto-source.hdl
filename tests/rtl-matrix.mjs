@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {compileSource,evaluateReference} from '../src/compiler.mjs';
 
-const widths=[1,8,16,32,64],ops=['+','-','&','|','^^','bitXor','wrapping_add','wrapping_sub'];
+const widths=[1,8,16,32,64],ops=['+','-','&','|','^^','bit_xor','wrapping_add','wrapping_sub'];
 const dir=mkdtempSync(join(tmpdir(),'ores-hdl-rtl-'));
 function run(cmd,args){
   const r=spawnSync(cmd,args,{encoding:'utf8',timeout:120000,maxBuffer:8*1024*1024});
@@ -14,7 +14,7 @@ function run(cmd,args){
 let checked=0,faults=0;
 try{
   for(const width of widths)for(const [index,op] of ops.entries()){
-    const expr=op==='bitXor'?'Integer.bitXor(a,b)':op.startsWith('wrapping_')?op+'(a,b)':'a '+op+' b';
+    const expr=op==='bit_xor'?'Integer.bit_xor(a,b)':op.startsWith('wrapping_')?op+'(a,b)':'a '+op+' b';
     const {program,systemVerilog}=compileSource('fnc f(u'+width+' a,u'+width+' b):u'+width+' { return '+expr+'; }');
     const mask=(1n<<BigInt(width))-1n,checkedOp=op==='+'||op==='-';
     const vectors=[[0n,0n],[mask,1n],[mask,mask],[1n,mask],[mask>>1n,mask]];

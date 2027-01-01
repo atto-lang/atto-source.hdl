@@ -25,7 +25,7 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 
 | | Rust | JS reference |
 |---|---|---|
-| Scalar combinational profile (`u1..u64`, checked `+ -`, `wrapping_add`/`wrapping_sub`, `& \| ^^`, equality conditionals, `Integer.bitXor`, literals, all header spellings, namespace/export metadata) | yes | yes |
+| Scalar combinational profile (`u1..u64`, checked `+ -`, `wrapping_add`/`wrapping_sub`, `& \| ^^`, equality conditionals, `Integer.bit_xor`, literals, all header spellings, namespace/export metadata) | yes | yes |
 | Fail-closed admission diagnostics for that profile | yes, same codes and offsets | yes |
 | SystemVerilog output | byte-identical | yes |
 | CIRCT `hw`/`comb` MLIR output | yes | no |
