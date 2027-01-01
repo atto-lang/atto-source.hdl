@@ -1,8 +1,10 @@
-//! SystemVerilog back end for the `int` profile: one module per function, and
-//! two per actor: the logic of a turn, and the registers around it.
+//! SystemVerilog back end for the `int` profile: one module per function, two
+//! per actor (the logic of a turn, and the registers around it), and one per
+//! pipeline that connects its actors.
 
 use crate::int_hir::{
-    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Turn, Ty, Value,
+    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
+    Value,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -22,6 +24,10 @@ pub fn emit(library: &Library) -> String {
         turn_module(a, &mut out);
         out.push('\n');
         actor(a, &mut out);
+    }
+    for p in library.pipelines() {
+        out.push('\n');
+        pipeline(p, library, &mut out);
     }
     out
 }
@@ -98,8 +104,23 @@ fn turn_module(a: &Actor, out: &mut String) {
         .collect();
     let mut body = Body::default();
     let (values, fault) = body.turn(&a.turn);
-    let reply = a.turn.ty();
-    ports.push(format!("    output {} out_result", logic(reply)));
+    let result = a.turn.ty();
+    let mut fault = fault;
+    // What leaves the actor: the reply, or whether to emit and the message.
+    let mut results = vec![("result".to_string(), result, values[0].clone())];
+    if let Some(e) = &a.emission {
+        if let Some(name) = &e.result {
+            body.wire(name, result, &values[0]);
+        }
+        let (emitted, f) = body.turn(&e.body);
+        fault = either(fault, f);
+        let fields = e.message.iter().map(|p| (format!("mail_{}", p.name), p.ty));
+        let names = std::iter::once(("emit".to_string(), Ty::Bool)).chain(fields);
+        results = names.zip(emitted).map(|((n, ty), v)| (n, ty, v)).collect();
+    }
+    for (name, ty, _) in &results {
+        ports.push(format!("    output {} out_{name}", logic(*ty)));
+    }
     for s in &a.state {
         let ty = logic(s.initial.ty());
         ports.push(format!("    output {ty} out_state_{}", s.name));
@@ -108,25 +129,61 @@ fn turn_module(a: &Actor, out: &mut String) {
     let fault = fault.unwrap_or_else(|| "1'b0".into());
     let _ = write!(
         out,
-        "module ores_{}_turn(\n{}\n);\n{}    assign out_fault = {fault};\n    \
-         assign out_result = out_fault ? {} : {};\n",
+        "module ores_{}_turn(\n{}\n);\n{}    assign out_fault = {fault};\n",
         a.name,
         ports.join(",\n"),
         body.wires,
-        zero(reply),
-        values[0],
     );
+    for (name, ty, v) in results {
+        let none = zero(ty);
+        let _ = writeln!(out, "    assign out_{name} = out_fault ? {none} : {v};");
+    }
     for (s, v) in a.state.iter().zip(&values[1..]) {
         let _ = writeln!(out, "    assign out_state_{} = {v};", s.name);
     }
     out.push_str("endmodule\n");
 }
 
-/// Mailbox, state, reply and failure flag of a serial actor. The rules are in
-/// atto-spec `proposals/clocked-hardware-actors-v1.md`.
+/// A register of the slot where a turn leaves its reply or emitted message.
+pub(super) struct SlotField {
+    pub reg: String,
+    /// The output port that shows it.
+    pub port: String,
+    pub ty: Ty,
+    /// The wire with its next value.
+    pub staged: String,
+}
+
+/// The slot of an actor: its `full` flag, the wire that says whether a turn
+/// fills it (`None` if every turn does), and its fields.
+pub(super) fn slot(a: &Actor) -> (&'static str, Option<&'static str>, Vec<SlotField>) {
+    let field = |reg: &str, port: &str, ty, staged: &str| SlotField {
+        reg: reg.into(),
+        port: port.into(),
+        ty,
+        staged: staged.into(),
+    };
+    match &a.emission {
+        None => {
+            let error = field("reply_error", "out_error", Ty::Bool, "failed");
+            let reply = field("reply", "out_reply", a.turn.ty(), "result");
+            ("reply_full", None, vec![error, reply])
+        }
+        Some(e) => {
+            let fields = e.message.iter().map(|Param { name: f, ty }| {
+                let (reg, port) = (format!("slot_{f}"), format!("out_{f}"));
+                field(&reg, &port, *ty, &format!("emitted_{f}"))
+            });
+            ("pending", Some("emits"), fields.collect())
+        }
+    }
+}
+
+/// Mailbox, state, outgoing slot and failure flag of a serial actor. The rules
+/// are in atto-spec `proposals/clocked-hardware-actors-v1.md`.
 fn actor(a: &Actor, out: &mut String) {
     let (name, capacity) = (&a.name, a.capacity);
-    let reply = a.turn.ty();
+    let (full, fills, slot) = slot(a);
     let width = count_width(capacity);
     let mut ports = vec![
         "input logic clk".to_string(),
@@ -139,8 +196,11 @@ fn actor(a: &Actor, out: &mut String) {
     ports.extend([
         "output logic in_ready".into(),
         "output logic out_valid".into(),
-        "output logic out_error".into(),
-        format!("output {} out_reply", logic(reply)),
+    ]);
+    for f in &slot {
+        ports.push(format!("output {} {}", logic(f.ty), f.port));
+    }
+    ports.extend([
         "input logic out_ready".into(),
         "output logic fault".into(),
         "input logic restart".into(),
@@ -183,7 +243,44 @@ fn actor(a: &Actor, out: &mut String) {
         pins.push(format!(".in_state_{s}(state_{s})"));
         pins.push(format!(".out_state_{s}(next_{s})"));
     }
-    pins.push(".out_result(result)".into());
+    let mut slot_regs = format!("    logic {full};\n");
+    let mut shown = format!("    assign out_valid = !rst && {full};\n");
+    let mut slot_resets = format!("            {full} <= 0;\n");
+    let mut stage = format!("                {full} <= {};\n", fills.unwrap_or("1"));
+    let mut clear = format!("                {full} <= 0;\n");
+    for SlotField {
+        reg,
+        port,
+        ty,
+        staged,
+    } in &slot
+    {
+        let _ = writeln!(slot_regs, "    {} {reg};", logic(*ty));
+        let _ = writeln!(shown, "    assign {port} = {reg};");
+        let _ = writeln!(slot_resets, "            {reg} <= 0;");
+        let _ = writeln!(stage, "                {reg} <= {staged};");
+        let _ = writeln!(clear, "                {reg} <= 0;");
+    }
+    // Wires from the turn logic.
+    let mut outputs = String::new();
+    match &a.emission {
+        None => {
+            let _ = writeln!(outputs, "    {} result;", logic(a.turn.ty()));
+            pins.push(".out_result(result)".into());
+        }
+        Some(e) => {
+            let _ = writeln!(outputs, "    logic emits;");
+            pins.push(".out_emit(emits)".into());
+            for f in &e.message {
+                let _ = writeln!(outputs, "    {} emitted_{};", logic(f.ty), f.name);
+                pins.push(format!(".out_mail_{0}(emitted_{0})", f.name));
+            }
+        }
+    }
+    let output = match &a.emission {
+        None => "the reply",
+        Some(_) => "a message",
+    };
     pins.push(".out_fault(failed)".into());
     let _ = write!(
         out,
@@ -192,40 +289,24 @@ fn actor(a: &Actor, out: &mut String) {
 );
     // mail_0 is the oldest of `count` messages.
     logic [{high}:0] count;
-{regs}    logic reply_full;
-    logic reply_error;
-    {ty} reply;
-    logic faulted;
+{regs}{slot_regs}    logic faulted;
     assign in_ready = !rst && count != {width}'d{capacity};
-    assign out_valid = !rst && reply_full;
-    assign out_error = reply_error;
-    assign out_reply = reply;
-    assign fault = !rst && faulted;
-    // A turn needs a message, a working actor and somewhere to put the reply.
-    wire run = count != {width}'d0 && !faulted && (!reply_full || out_ready);
+{shown}    assign fault = !rst && faulted;
+    // A turn needs a message, a working actor and somewhere to put {output}.
+    wire run = count != {width}'d0 && !faulted && (!{full} || out_ready);
     wire push = in_valid && in_ready;
     wire [{high}:0] left = run ? count - {width}'d1 : count;
-    {ty} result;
-    logic failed;
+{outputs}    logic failed;
 {wires}    ores_{name}_turn turn({pins});
     always_ff @(posedge clk) begin
         if (rst) begin
             count <= 0;
-{resets}            reply_full <= 0;
-            reply_error <= 0;
-            reply <= 0;
-            faulted <= 0;
+{resets}{slot_resets}            faulted <= 0;
         end else begin
             count <= push ? left + {width}'d1 : left;
 {shifts}{commits}            if (run) begin
-                reply_full <= 1;
-                reply_error <= failed;
-                reply <= result;
-            end else if (out_ready) begin
-                reply_full <= 0;
-                reply_error <= 0;
-                reply <= 0;
-            end
+{stage}            end else if (out_ready) begin
+{clear}            end
             faulted <= run ? failed : faulted && !restart;
         end
     end
@@ -233,9 +314,75 @@ endmodule
 ",
         ports = ports.join(",\n    "),
         high = width - 1,
-        ty = logic(reply),
         pins = pins.join(", "),
     );
+}
+
+/// The actors of a pipeline, each output connected to the next mailbox. Every
+/// connected port is a function of registers and `rst`, so no path runs
+/// through two actors in one cycle.
+fn pipeline(p: &Pipeline, library: &Library, out: &mut String) {
+    let stages = stages(p, library);
+    let (first, last) = (stages[0], stages[stages.len() - 1]);
+    let mut ports = vec![
+        "input logic clk".to_string(),
+        "input logic rst".into(),
+        "input logic in_valid".into(),
+    ];
+    for f in &first.message {
+        ports.push(format!("input {} in_{}", logic(f.ty), f.name));
+    }
+    ports.push("output logic in_ready".into());
+    ports.push("output logic out_valid".into());
+    for f in emitted(last) {
+        ports.push(format!("output {} out_{}", logic(f.ty), f.name));
+    }
+    ports.push("input logic out_ready".into());
+    for k in 0..stages.len() {
+        ports.push(format!("output logic fault_{k}"));
+        ports.push(format!("input logic restart_{k}"));
+    }
+    let mut body = String::new();
+    for (k, a) in stages.iter().enumerate() {
+        let (from, to) = (format!("link_{k}"), format!("link_{}", k + 1));
+        let from = if k == 0 { "in" } else { &from };
+        let to = if k + 1 == stages.len() { "out" } else { &to };
+        if to != "out" {
+            let _ = writeln!(body, "    logic {to}_valid;\n    logic {to}_ready;");
+            for f in emitted(a) {
+                let _ = writeln!(body, "    {} {to}_{};", logic(f.ty), f.name);
+            }
+        }
+        let mut pins = vec![".clk(clk)".to_string(), ".rst(rst)".into()];
+        pins.push(format!(".in_valid({from}_valid)"));
+        for Param { name: f, .. } in &a.message {
+            pins.push(format!(".in_{f}({from}_{f})"));
+        }
+        pins.push(format!(".in_ready({from}_ready)"));
+        pins.push(format!(".out_valid({to}_valid)"));
+        for Param { name: f, .. } in emitted(a) {
+            pins.push(format!(".out_{f}({to}_{f})"));
+        }
+        pins.push(format!(".out_ready({to}_ready)"));
+        pins.push(format!(".fault(fault_{k}), .restart(restart_{k})"));
+        let _ = writeln!(body, "    ores_{} stage_{k}({});", a.name, pins.join(", "));
+    }
+    let _ = write!(
+        out,
+        "module ores_{}(\n    {}\n);\n{body}endmodule\n",
+        p.name,
+        ports.join(",\n    ")
+    );
+}
+
+pub(super) fn stages<'a>(p: &Pipeline, library: &'a Library) -> Vec<&'a Actor> {
+    let actor = |name: &String| library.actor(name).expect("admitted stage");
+    p.stages.iter().map(actor).collect()
+}
+
+/// Fields of the message class that a stage emits.
+pub(super) fn emitted(a: &Actor) -> &[Param] {
+    &a.emission.as_ref().expect("a stage emits").message
 }
 
 /// Bits that hold 0 to `capacity`.
@@ -252,7 +399,7 @@ struct Body {
 }
 
 impl Body {
-    /// Returns the reply, then each new state field, and the fault condition.
+    /// Returns the value of each output, and the fault condition.
     fn turn(&mut self, t: &Turn) -> (Vec<String>, Option<String>) {
         match t {
             Turn::Let { name, value, body } => {
@@ -268,10 +415,9 @@ impl Body {
                 let values = pairs.map(|(y, n)| format!("({c} ? {y} : {n})")).collect();
                 (values, either(fault, select_fault(&c, fy, fnn)))
             }
-            Turn::Done { reply, state } => {
-                let (value, mut fault) = self.lower(reply);
-                let mut values = vec![value];
-                for e in state {
+            Turn::Done(outputs) => {
+                let (mut values, mut fault) = (Vec::new(), None);
+                for e in outputs {
                     let (v, f) = self.lower(e);
                     values.push(v);
                     fault = either(fault, f);
@@ -283,13 +429,17 @@ impl Body {
 
     /// Give a variable its own wire; returns the fault of its value.
     fn bind(&mut self, name: &str, value: &Expr) -> Option<String> {
-        let ty = logic(value.ty()).replace("logic", "wire");
         let (v, fault) = self.lower(value);
+        self.wire(name, value.ty(), &v);
+        fault
+    }
+
+    fn wire(&mut self, name: &str, ty: Ty, v: &str) {
+        let ty = logic(ty).replace("logic", "wire");
         let wire = format!("l_{}", self.next);
         self.next += 1;
         let _ = writeln!(self.wires, "    {ty} {wire} = {v};");
         self.locals.insert(name.to_string(), wire);
-        fault
     }
 
     /// Returns the value and the condition under which computing it faults.

@@ -111,6 +111,7 @@ jobs:
           grep -F 'INT_PROFILE_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'SIZED_INTEGER_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'CLOCKED_ACTOR_PASS:' "$RUNNER_TEMP/circt.log"
+          grep -F 'ACTOR_PIPELINE_PASS:' "$RUNNER_TEMP/circt.log"
       - name: Simulate a clocked actor from both back ends
         run: |
           set -euo pipefail
@@ -128,3 +129,15 @@ jobs:
             node tests/clocked-actor-rtl.mjs "$RUNNER_TEMP/accumulator-$capacity.sv" "$capacity"
             node tests/clocked-actor-rtl.mjs "$RUNNER_TEMP/accumulator-$capacity.circt.sv" "$capacity"
           done
+      - name: Simulate an actor pipeline from both back ends
+        run: |
+          set -euo pipefail
+          for emit in sv mlir; do
+            cargo run --locked --quiet --manifest-path crates/atto-hdl/Cargo.toml -- \
+              --profile=int --emit=$emit tests/fixtures/actor-pipeline-v1/level-alarm.atto \
+              "$RUNNER_TEMP/level-alarm.$emit"
+          done
+          circt-opt "$RUNNER_TEMP/level-alarm.mlir" --lower-seq-to-sv \
+            --export-verilog -o /dev/null > "$RUNNER_TEMP/level-alarm.circt.sv"
+          node tests/actor-pipeline-rtl.mjs "$RUNNER_TEMP/level-alarm.sv"
+          node tests/actor-pipeline-rtl.mjs "$RUNNER_TEMP/level-alarm.circt.sv"
