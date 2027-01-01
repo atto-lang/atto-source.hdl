@@ -478,13 +478,21 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
                 ("bool", "a >= b", "~lt", None),
                 ("bool", &is_max, &at_max, None),
                 (&ty, "a * b", &format!("full[{top}:0]"), Some("mul_f")),
+                // A product in the arm not chosen cannot fault.
+                (
+                    &ty,
+                    "a < b ? a * b + 1 : b",
+                    &format!("lt ? full[{top}:0] + 1 : in_b"),
+                    Some(&format!("lt & (mul_f | full[{top}:0] == {max})")),
+                ),
             ];
             for (returns, expr, value, fault) in cases {
-                if expr == "a * b" && bits > MAX_MULTIPLY_BITS {
+                let multiplies = expr.contains('*');
+                if multiplies && bits > MAX_MULTIPLY_BITS {
                     continue;
                 }
                 let start = std::time::Instant::now();
-                let multiply = if expr == "a * b" { &multiply } else { "" };
+                let multiply = if multiplies { &multiply } else { "" };
                 let source = format!("fnc f({ty} a, {ty} b): {returns} {{ return {expr}; }}");
                 let range = if returns == "bool" {
                     String::new()
@@ -512,7 +520,7 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
                 }
                 println!("{ty} {expr}: {:.1}s", start.elapsed().as_secs_f32());
                 // Negative controls: the overflow check, and the order, of
-                // the other sign.
+                // the other sign, and a fault from the arm not chosen.
                 let wrong = match (expr, signed) {
                     ("a + b", true) => ours.replace(
                         &format!("(t_0[{bits}] ^ t_0[{top}])"),
@@ -527,6 +535,9 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
                         &format!("[{wide}:{bits}])"),
                         &format!("[{}:{bits}])", wide - 1),
                     ),
+                    ("a < b ? a * b + 1 : b", _) => {
+                        ours.replace("out_fault = ((in_a < in_b) ?", "out_fault = (1'b1 ?")
+                    }
                     ("a < b", true) => ours.replace("logic signed", "logic"),
                     ("a < b", false) => ours.replace("logic [", "logic signed ["),
                     _ => continue,
@@ -537,7 +548,7 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
             }
         }
     }
-    assert_eq!((proofs, refuted), (78, 18));
+    assert_eq!((proofs, refuted), (86, 22));
     println!("SIZED_INTEGER_PASS: {proofs} proofs; {refuted} mutants refuted");
 }
 

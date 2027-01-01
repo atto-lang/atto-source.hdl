@@ -1823,7 +1823,7 @@ fn fold(e: &mut Expr, at: usize) -> Result<(), Fail> {
     } else if *op == ArithOp::Mul && ty.bits > MAX_MULTIPLY_BITS {
         let detail = format!(
             "{} is too wide to multiply in one clock cycle; \
-             use a type of at most {MAX_MULTIPLY_BITS} bits",
+             use a type of at most {MAX_MULTIPLY_BITS} bits, or constants on both sides",
             spell(Ty::Int(*ty))
         );
         return fail("HDL_MULTIPLY_WIDTH", at, detail);
