@@ -832,6 +832,13 @@ fn divided_turns_equal_undivided_ones() {
           receive(ActorMail<In> mail): void ::
             val r = self.handle_state(critical-write |s| -> {
               s.sum = s.sum * mail.value.b + 1;
+              // Nothing uses these, and they take longer than the rest.
+              val z0 = s.sum < mail.value.b;
+              val z1 = (if z0 then s.sum else mail.value.b fi) < s.sum;
+              val z2 = (if z1 then s.sum else mail.value.b fi) < s.sum;
+              val z3 = (if z2 then s.sum else mail.value.b fi) < s.sum;
+              val z4 = (if z3 then s.sum else mail.value.b fi) < s.sum;
+              val z5 = (if z4 then s.sum else mail.value.b fi) < s.sum;
               if mail.value.c or s.sum >= 9 {
                 s.low = pick(s.low, y: mail.value.a);
                 return -s.low;

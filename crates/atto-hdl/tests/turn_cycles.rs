@@ -3,6 +3,7 @@
 //! `tests/circt.rs` proves the clocked behavior.
 
 use atto_hdl::int_hir::{Emitted, EvalError, Library, Ty, Value};
+use atto_hdl::steps::{Node, Op};
 use atto_hdl::{compile_int, parse_int, Emit};
 
 fn code(source: &str) -> &'static str {
@@ -267,7 +268,17 @@ fn divided_turns_match_the_evaluator() {
     ] {
         let calls = if expr.contains("area") { calls } else { "" };
         let actor = scaler("#[mailbox_capacity(1), turn_cycles(N)]", ty, expr);
+        // The same with values that nothing uses, which take longer than the reply.
+        let unused = actor.replace(
+            "return s.last;",
+            "val bool x0 = s.last < a;
+             val bool x1 = (if x0 then s.last else b fi) < a;
+             val bool x2 = (if x1 then s.last else b fi) < a;
+             return s.last;",
+        );
+        assert_ne!(actor, unused);
         sources.push(format!("{calls}{actor}"));
+        sources.push(format!("{calls}{unused}"));
     }
     std::thread::scope(|scope| {
         for source in &sources {
@@ -292,8 +303,11 @@ fn check_divisions(source: &str) {
         let steps = actor.steps.as_ref().expect("more than one cycle");
         assert!(steps.last() <= n, "{} steps in {n} cycles", steps.last());
         divided += usize::from(steps.last() > 1);
-        // No step uses a value before it is there.
-        for node in &steps.nodes {
+        // Every value is used, and none before it is there.
+        for (id, node) in steps.nodes.iter().enumerate() {
+            let used = |n: &Node| n.op.operands().contains(&id);
+            let shown = steps.outputs.iter().any(|&(_, output)| output == id);
+            assert!(shown || steps.nodes.iter().any(used), "{node:?}");
             for id in node.op.operands() {
                 assert!(steps.nodes[id].step <= node.step, "{node:?}");
             }
@@ -340,11 +354,7 @@ fn more_cycles_make_shorter_steps() {
                 .iter()
                 .filter(move |n| n.step == step && n.width == 65)
         };
-        let adds = (1..=n).map(|step| {
-            adds(step)
-                .filter(|n| matches!(n.op, atto_hdl::steps::Op::Add(..)))
-                .count()
-        });
+        let adds = (1..=n).map(|step| adds(step).filter(|n| matches!(n.op, Op::Add(..))).count());
         adds.max().unwrap()
     };
     let found = [2, 4, 8].map(longest);

@@ -79,6 +79,57 @@ impl Op {
             Op::Mux { cond, yes, no } => vec![cond, yes, no],
         }
     }
+
+    fn operands_mut(&mut self) -> Vec<&mut Id> {
+        match self {
+            Op::Input(_) | Op::Const(_) => vec![],
+            Op::Extract { of, .. } | Op::Extend { of, .. } | Op::Not(of) => vec![of],
+            Op::Add(a, b)
+            | Op::Sub(a, b)
+            | Op::Mul { a, b, .. }
+            | Op::Less { a, b, .. }
+            | Op::Eq(a, b)
+            | Op::And(a, b)
+            | Op::Or(a, b)
+            | Op::Xor(a, b)
+            | Op::Concat { high: a, low: b } => vec![a, b],
+            Op::Mux { cond, yes, no } => vec![cond, yes, no],
+        }
+    }
+}
+
+/// Remove the operations that no output needs. They would take space, and steps
+/// of their own after the outputs are ready.
+fn remove_unused(nodes: &mut Vec<Node>, outputs: &mut [(String, Id)]) {
+    let mut used = vec![false; nodes.len()];
+    for &(_, id) in outputs.iter() {
+        used[id] = true;
+    }
+    // Operands come first, so each operation is reached after all of its users.
+    for id in (0..nodes.len()).rev() {
+        if used[id] {
+            for operand in nodes[id].op.operands() {
+                used[operand] = true;
+            }
+        }
+    }
+    // The new place of each operation that stays.
+    let places = used.iter().scan(0, |next, &used| {
+        let place = *next;
+        *next += usize::from(used);
+        Some(place)
+    });
+    let places: Vec<Id> = places.collect();
+    let mut each = used.into_iter();
+    nodes.retain(|_| each.next().expect("one for each node"));
+    for node in nodes {
+        for operand in node.op.operands_mut() {
+            *operand = places[*operand];
+        }
+    }
+    for (_, id) in outputs {
+        *id = places[*id];
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,7 +200,8 @@ pub(crate) fn divide(actor: &Actor, functions: &[Function], cycles: u32) -> Resu
 
 /// Give every operation the earliest step that keeps each step shorter than
 /// some limit, for the lowest limit that fits in `cycles`.
-fn schedule(mut nodes: Vec<Node>, outputs: Vec<(String, Id)>, cycles: u32) -> Steps {
+fn schedule(mut nodes: Vec<Node>, mut outputs: Vec<(String, Id)>, cycles: u32) -> Steps {
+    remove_unused(&mut nodes, &mut outputs);
     let delays: Vec<u32> = nodes
         .iter()
         .map(|n| delay(&n.op, |id| nodes[id].width))
@@ -190,7 +242,9 @@ fn schedule(mut nodes: Vec<Node>, outputs: Vec<(String, Id)>, cycles: u32) -> St
     for (node, (step, _)) in nodes.iter_mut().zip(places) {
         node.step = step;
     }
-    Steps { nodes, outputs }
+    let steps = Steps { nodes, outputs };
+    assert!(steps.last() <= cycles, "the work fits in the turn");
+    steps
 }
 
 fn mask(width: u32) -> u128 {
