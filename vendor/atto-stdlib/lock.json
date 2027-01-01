@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "a5f9546165a8c9a0aa7f2e961bf67263fdfb7fcb",
-    "tree": "4682d2f61edd24a808ce6297030585215124da86"
+    "commit": "104bb12814bdcf9a5f237b5154a3c33e41700a96",
+    "tree": "bebb8b52202ae6f4a9f47ff61408eb0713688660"
   },
   "units": [
     {
@@ -72,6 +72,12 @@
       "output_sha256": "ad35ecf72ce0898cee0e406363281bd602c1fb788fb3c2fd579ee8f25420b1f4"
     },
     {
+      "source": "stdlib/core/cmp.atto",
+      "output": "core/cmp.atto",
+      "source_sha256": "1b3e3fcc85d2abf34c0cf0402b617959e3367ef34bfa82baba76e2a9a70e11a5",
+      "output_sha256": "1b3e3fcc85d2abf34c0cf0402b617959e3367ef34bfa82baba76e2a9a70e11a5"
+    },
+    {
       "source": "stdlib/core/convert.atto",
       "output": "stdlib/core/convert.atto",
       "source_sha256": "c7f6ac8a6daa828bfc301b3d5aaf91655503b96b636403518d5a77ba487ad38e",
@@ -120,6 +126,12 @@
       "output_sha256": "b5dc78d384ff747b35c38b512fba14a17ada610d85374ac0242797165c00ff8e"
     },
     {
+      "source": "stdlib/core/perf_policy.atto",
+      "output": "core/perf_policy.atto",
+      "source_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a",
+      "output_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a"
+    },
+    {
       "source": "stdlib/core/policy/mem.atto",
       "output": "stdlib/core/mem.atto",
       "source_sha256": "76409203b7d740752a1d5735fdf47f1c1b0f7c799d2f7b39de866ac25deb6ad6",
@@ -148,6 +160,12 @@
       "output": "stdlib/core/size_math.atto",
       "source_sha256": "d180c7c46fa169a2954f49654730fcbfb62044a594e543e4ec33052391e606e5",
       "output_sha256": "d180c7c46fa169a2954f49654730fcbfb62044a594e543e4ec33052391e606e5"
+    },
+    {
+      "source": "stdlib/core/slice.atto",
+      "output": "core/slice.atto",
+      "source_sha256": "13dc12df20537870b01c28ce2f2c1bb4d4e9b1205aa265fc3cac7295843bb56a",
+      "output_sha256": "13dc12df20537870b01c28ce2f2c1bb4d4e9b1205aa265fc3cac7295843bb56a"
     },
     {
       "source": "stdlib/core/types.atto",
