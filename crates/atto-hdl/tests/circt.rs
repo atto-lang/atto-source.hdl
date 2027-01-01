@@ -394,20 +394,20 @@ fn clocked_actors_match_the_specified_protocol() {
     const STEPS: usize = 9;
     const SOURCE: &str = "
         define class Put implements UnaryRequest<int> as
-          const int value_in;
-          const bool keep;
+          val int value_in;
+          val bool keep;
         end
         #[mailbox_capacity(CAP)]
         define serial actor Cell as
           state { let int held: 7; }
-          receive(ActorMail<Put> mail): int ::
-            return self.handle_state(critical-write |s| -> {
+          receive(ActorMail<Put> mail): void ::
+            mail.respond_with(self.handle_state(critical-write |s| -> {
               val old = s.held;
               if mail.value.keep { return old; }
               s.held = mail.value.value_in;
               val int checked = s.held + 1;
               return old;
-            });
+            })).or_throw();
           end
         end";
     const GOLD: &str = "

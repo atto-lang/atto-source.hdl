@@ -51,14 +51,14 @@ const MAX_INSTANCES: usize = 4096;
 /// Every queued message is held in registers.
 const MAX_MAILBOX: usize = 64;
 
-/// `define class Add implements UnaryRequest<int> as const int amount; end`
+/// `define class Add implements UnaryRequest<int> as val int amount; end`
 struct Message {
     name: String,
     fields: Vec<Param>,
     reply: Ty,
 }
 
-/// An actor up to the argument of `self.handle_state(`.
+/// An actor whose `handle_state` callback is not parsed yet.
 struct ActorHeader {
     name: String,
     at: usize,
@@ -67,7 +67,9 @@ struct ActorHeader {
     /// Name of the `receive` parameter, and its message class.
     mail: String,
     message: (usize, String),
-    reply: Ty,
+    /// `val` that holds the answer, if there is one: position, name and type.
+    answer: Option<(usize, String, Option<Ty>)>,
+    /// First token of the argument of `handle_state`.
     body: usize,
 }
 
@@ -462,13 +464,18 @@ impl<'a> Parser<'a> {
         self.eat("pub");
         self.expect("define")?;
         self.eat("pub");
+        // `unary` says what the message class already requires.
+        let unary = self.eat("unary");
         let kind = self.take();
-        if kind.value == "class" && capacity.is_none() {
+        if kind.value == "class" && capacity.is_none() && !unary {
             return self.message().map(Definition::Message);
         }
         if kind.value == "actor" {
             let detail = "a hardware actor handles one message at a time: declare it serial";
             return fail("HDL_ACTOR_SERIAL", kind.at, detail);
+        }
+        if kind.value == "serial" && !unary {
+            self.eat("unary");
         }
         if kind.value != "serial" || !self.is("actor") {
             let detail = "only message classes and serial actors can be defined";
@@ -495,9 +502,11 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         while !self.eat("end") {
             let at = self.peek().at;
-            if !self.eat("const") {
-                self.eat("val");
+            if self.is("const") {
+                let detail = "a const field is fixed at compile time; a message field is val";
+                return fail("HDL_MESSAGE_FIELD", at, detail);
             }
+            self.eat("val");
             self.param(&mut fields)?;
             // `in_valid` and `in_ready` are ports of every actor.
             if fields
@@ -519,6 +528,10 @@ impl<'a> Parser<'a> {
     fn actor_header(&mut self, capacity: usize) -> Result<ActorHeader, Fail> {
         let at = self.peek().at;
         let name = self.ident()?;
+        let receives = match self.eat("receives") {
+            true => Some(self.ident()?),
+            false => None,
+        };
         self.expect("as")?;
         let mut state = Vec::new();
         if self.eat("state") {
@@ -544,6 +557,10 @@ impl<'a> Parser<'a> {
         self.expect("ActorMail")?;
         self.expect("<")?;
         let message = (self.peek().at, self.ident()?);
+        if receives.is_some_and(|r| r != message.1) {
+            let detail = "receive must take the message class the actor receives";
+            return fail("HDL_MISMATCH", message.0, detail);
+        }
         self.expect(">")?;
         let mail = match labelled {
             Some(mail) => mail,
@@ -553,7 +570,10 @@ impl<'a> Parser<'a> {
         if !self.eat("->") {
             self.expect(":")?;
         }
-        let reply = self.ty()?;
+        if !self.eat("void") {
+            let detail = "receive returns void and answers with mail.respond_with(...)";
+            return fail("HDL_ACTOR_REPLY", self.peek().at, detail);
+        }
         let close = if self.eat("{") {
             "}"
         } else {
@@ -561,11 +581,47 @@ impl<'a> Parser<'a> {
             self.expect(":")?;
             "end"
         };
-        for word in ["return", "self", ".", "handle_state", "("] {
+        // `val x = handle_state(...); mail.respond_with(x);`, or the same
+        // with the call as the argument.
+        let mut answer = None;
+        let mut body = self.i;
+        if self.eat("val") {
+            let mut declared = None;
+            if !self.next_is("=") && !self.next_is(":") {
+                declared = Some(self.ty()?);
+            }
+            let at = self.peek().at;
+            let name = self.ident()?;
+            if declared.is_none() && self.eat(":") {
+                declared = Some(self.ty()?);
+            }
+            if name == mail {
+                let detail = format!("{name} is already declared; shadowing is not allowed");
+                return fail("HDL_DUPLICATE", at, detail);
+            }
+            self.expect("=")?;
+            body = self.state_callback()?;
+            self.expect(";")?;
+            answer = Some((at, name, declared));
+        }
+        for word in [mail.as_str(), ".", "respond_with", "("] {
             self.expect(word)?;
         }
-        let body = self.i;
-        self.skip("(", ")")?;
+        match &answer {
+            Some((_, name, _)) => self.expect(name)?,
+            None => body = self.state_callback()?,
+        }
+        self.expect(")")?;
+        // The reply slot is reserved before the turn, so staging cannot fail,
+        // but source may not ignore the `Result`.
+        let after = self.peek().at;
+        if !self.eat(".") {
+            let detail = "respond_with returns a Result; add .or_throw()";
+            return fail("HDL_RESULT_IGNORED", after, detail);
+        }
+        for word in ["or_throw", "(", ")"] {
+            self.expect(word)?;
+        }
         self.end_statement()?;
         self.expect(close)?;
         self.expect("end")?;
@@ -576,9 +632,21 @@ impl<'a> Parser<'a> {
             state,
             mail,
             message,
-            reply,
+            answer,
             body,
         })
+    }
+
+    /// Skip `self.handle_state(...)`; returns where its argument starts.
+    fn state_callback(&mut self) -> Result<usize, Fail> {
+        if self.eat("self") {
+            self.expect(".")?;
+        }
+        self.expect("handle_state")?;
+        self.expect("(")?;
+        let body = self.i;
+        self.skip("(", ")")?;
+        Ok(body)
     }
 
     /// `let int total: 0`, `let int total = 0` or `let total: int = 0`.
@@ -628,9 +696,15 @@ impl<'a> Parser<'a> {
             let detail = format!("undeclared message class {name}");
             return fail("HDL_UNBOUND", *at, detail);
         };
-        if message.reply != h.reply {
-            let detail = format!("{name} is answered with {}", spell(message.reply));
-            return fail("HDL_RETURN_TYPE", *at, detail);
+        if let Some((at, answer, ty)) = &h.answer {
+            if self.signatures.iter().any(|f| f.name == *answer) {
+                let detail = format!("{answer} is already declared; shadowing is not allowed");
+                return fail("HDL_DUPLICATE", *at, detail);
+            }
+            if ty.is_some_and(|ty| ty != message.reply) {
+                let detail = format!("{name} is answered with {}", spell(message.reply));
+                return fail("HDL_MISMATCH", *at, detail);
+            }
         }
         let start = self.peek().at;
         self.expect("critical")?;
@@ -675,8 +749,8 @@ impl<'a> Parser<'a> {
             self.done(reply)
         };
         self.expect(")")?;
-        if turn.ty() != h.reply {
-            let detail = format!("receive returns {}", spell(h.reply));
+        if turn.ty() != message.reply {
+            let detail = format!("{name} is answered with {}", spell(message.reply));
             return fail("HDL_RETURN_TYPE", start, detail);
         }
         Ok(turn)

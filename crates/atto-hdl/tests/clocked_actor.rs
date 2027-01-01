@@ -6,14 +6,14 @@ use atto_hdl::{compile_int, parse_int, Emit};
 
 const ACCUMULATOR: &str = include_str!("../../../tests/fixtures/clocked-actor-v1/accumulator.atto");
 
-const ADD: &str = "define class Add implements UnaryRequest<int> as const int amount; end ";
+const ADD: &str = "define class Add implements UnaryRequest<int> as val int amount; end ";
 
 /// An actor with state `int total` and `bool seen`, and this callback.
 fn actor(callback: &str) -> String {
     format!(
         "{ADD}#[mailbox_capacity(1)] define serial actor A as
          state {{ let int total: 0; let bool seen: false; }}
-         receive(ActorMail<Add> mail): int {{ return self.handle_state({callback}); }}
+         receive(ActorMail<Add> mail): void {{ mail.respond_with(self.handle_state({callback})).or_throw(); }}
          end"
     )
 }
@@ -100,12 +100,18 @@ fn turns_update_state_and_reply() {
 fn equivalent_spellings_give_the_same_hardware() {
     let expected = compile_int(ACCUMULATOR, Emit::SystemVerilog).unwrap();
     for (from, to) in [
-        ("const int amount", "int amount"),
-        ("const int amount", "const amount: int"),
+        ("val int amount", "int amount"),
+        ("val int amount", "amount: int"),
         ("let int total: 0", "let int total = 0;"),
         ("let int total: 0", "let total: int = 0"),
         ("ActorMail<Add> mail", "mail: ActorMail<Add>"),
-        ("): int ::", ") -> int ::"),
+        ("): void ::", ") -> void ::"),
+        ("val total = self", "val int total = self"),
+        ("val total = self", "val total: int = self"),
+        ("self.handle_state", "handle_state"),
+        ("serial actor", "serial unary actor"),
+        ("serial actor", "unary serial actor"),
+        ("Accumulator as", "Accumulator receives Add as"),
         ("return s.total\n", "^ s.total;\n"),
         ("define serial", "define pub serial"),
     ] {
@@ -154,8 +160,8 @@ fn a_message_may_have_no_fields_or_several() {
         let source = format!(
             "define class M implements UnaryRequest<bool> as {fields} end
              #[mailbox_capacity(3)] define serial actor A as
-             receive(ActorMail<M> mail): bool ::
-               return self.handle_state(critical-read |s| -> true); end end"
+             receive(ActorMail<M> mail): void ::
+               mail.respond_with(self.handle_state(critical-read |s| -> true)).or_throw(); end end"
         );
         let sv = compile_int(&source, Emit::SystemVerilog).unwrap();
         let shell = &sv[sv.find("module ores_A(").unwrap()..];
@@ -173,7 +179,8 @@ fn everything_else_is_rejected() {
         ("HDL_MAILBOX_CAPACITY", "capacity(2)", "capacity(65)"),
         ("HDL_ATTRIBUTE", "mailbox_capacity(2)", "inline"),
         ("HDL_ACTOR_SERIAL", "serial actor", "actor"),
-        ("HDL_ACTOR_UNSUPPORTED", "serial actor", "unary actor"),
+        ("HDL_ACTOR_SERIAL", "serial actor", "unary actor"),
+        ("HDL_ACTOR_UNSUPPORTED", "serial actor", "http actor"),
         (
             "HDL_DURABLE_ACTOR_UNSUPPORTED",
             "serial actor",
@@ -196,6 +203,33 @@ fn everything_else_is_rejected() {
         ("HDL_MESSAGE_MODE", " implements UnaryRequest<int>", ""),
         ("HDL_MESSAGE_MODE", "UnaryRequest<int>", "OneWayMessage"),
         ("HDL_RETURN_TYPE", "UnaryRequest<int>", "UnaryRequest<bool>"),
+        ("HDL_RESULT_IGNORED", ".or_throw()", ""),
+        ("HDL_MESSAGE_FIELD", "val int amount", "const int amount"),
+        ("HDL_ACTOR_REPLY", "): void", "): int"),
+        ("HDL_MISMATCH", "val total =", "val bool total ="),
+        (
+            "HDL_MISMATCH",
+            "Accumulator as",
+            "Accumulator receives Sub as",
+        ),
+        ("HDL_DUPLICATE", "val total =", "val mail ="),
+        ("HDL_SYNTAX", "respond_with(total)", "respond_with(other)"),
+        (
+            "HDL_SYNTAX",
+            "respond_with(total)",
+            "respond_with(total + 1)",
+        ),
+        (
+            "HDL_SYNTAX",
+            "mail.respond_with(total).or_throw();",
+            "return total;",
+        ),
+        ("HDL_SYNTAX", "mail.respond_with(total).or_throw();", ""),
+        (
+            "HDL_SYNTAX",
+            ".or_throw();",
+            ".or_throw(); mail.respond_with(total);",
+        ),
         ("HDL_RETURN_TYPE", "return s.total\n", "return true\n"),
         ("HDL_RESERVED_NAME", "int amount", "int ready"),
         ("HDL_UNBOUND", "ActorMail<Add>", "ActorMail<Sub>"),

@@ -70,7 +70,7 @@ clocked module, following atto-spec `proposals/clocked-hardware-actors-v1.md`:
 
 ```atto
 define class Add implements UnaryRequest<int> as
-  const int amount;
+  val int amount;
 end
 
 #[mailbox_capacity(2)]
@@ -79,11 +79,12 @@ define serial actor Accumulator as
     let int total: 0
   }
 
-  receive(ActorMail<Add> mail): int ::
-    return self.handle_state(critical-write |s| -> {
+  receive(ActorMail<Add> mail): void ::
+    val total = self.handle_state(critical-write |s| -> {
       s.total = s.total + mail.value.amount;
       return s.total
-    })
+    });
+    mail.respond_with(total).or_throw();
   end
 end
 ```
@@ -95,9 +96,14 @@ end
   `fault`. The actor then waits for `restart` with its queued mail intact.
 * `mailbox_capacity` is required, from 1 to 64. The mailbox is made of
   registers, so a large one is expensive.
-* `receive` returns one `handle_state` callback, `critical-write` or
-  `critical-read`. Inside a statement conditional, every arm must return; an
-  assignment cannot fall through past `fi`.
+* `receive` returns `void` and answers with
+  `mail.respond_with(...).or_throw()`, as atto-spec
+  `decisions/2026-12-31-open-surface-forms.md` (Q9) rules. The answer is one
+  `handle_state` callback, `critical-write` or `critical-read`, passed directly
+  or through a `val`; it cannot be used in a larger expression yet. Inside a
+  statement conditional, every arm must return; an assignment cannot fall
+  through past `fi`.
+* `define serial unary actor` and a `receives Add` clause are accepted.
 * Messages are classes that implement `UnaryRequest<int>` or
   `UnaryRequest<bool>`. Fields are `int` or `bool`.
 * Not supported yet: sending to other actors, one-way messages, turns of
