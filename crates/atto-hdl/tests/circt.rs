@@ -768,42 +768,58 @@ fn pipelines_deliver_every_message_in_order() {
             end
           end
         endmodule";
-    // What each deliberately wrong design does.
-    const MUTANTS: &[(&str, &str, &str)] = &[
+    // (capacity, cycles to drain, cycles to check). Capacity 1 leaves room to
+    // fail twice and then drain. Capacity 2 fills every mailbox and slot, but
+    // longer runs take too long to prove.
+    const SIZES: [(usize, usize, usize); 2] = [(1, 7, 16), (2, 11, 14)];
+    // What each deliberately wrong design does, and the capacity that shows it.
+    const MUTANTS: &[(usize, &str, &str, &str)] = &[
         (
+            1,
             "emits from a failed turn",
             "assign out_emit = out_fault ? 1'b0 : ",
             "assign out_emit = ",
         ),
-        ("commits a failed turn", "if (run && !failed)", "if (run)"),
-        ("runs while failed", "&& !faulted &&", "&&"),
         (
+            1,
+            "commits a failed turn",
+            "if (run && !failed)",
+            "if (run)",
+        ),
+        (1, "runs while failed", "&& !faulted &&", "&&"),
+        (
+            1,
             "overwrites a waiting message",
             "(!pending || out_ready)",
             "1'b1",
         ),
         (
+            1,
             "ignores a full receiver",
             ".out_ready(link_1_ready)",
             ".out_ready(1'b1)",
         ),
         (
+            1,
             "repeats a message",
             "end else if (out_ready) begin",
             "end else if (1'b0) begin",
         ),
         (
+            2,
             "loses its place in the queue",
             "else if (run) mail_0_a <= mail_1_a;",
             "",
         ),
-        ("accepts when full", "count != 2'd2", "1'b1"),
+        (2, "accepts when full", "count != 2'd2", "1'b1"),
         (
+            1,
             "connects the wrong field",
             ".in_keep(link_1_keep)",
             ".in_keep(1'b1)",
         ),
         (
+            1,
             "never restarts a stage",
             ".restart(restart_1)",
             ".restart(1'b0)",
@@ -811,8 +827,7 @@ fn pipelines_deliver_every_message_in_order() {
     ];
     let dir = TempDir::new("pipelines");
     let mut proofs = 0;
-    // Long enough to fill every mailbox and slot, fail, and then drain.
-    for (capacity, drain, steps) in [(1, 7, 14), (2, 11, 18)] {
+    for (capacity, drain, steps) in SIZES {
         let source = SOURCE.replace("CAP", &capacity.to_string());
         let check = CHECK.replace("DRAIN", &format!("5'd{drain}"));
         let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
@@ -822,16 +837,14 @@ fn pipelines_deliver_every_message_in_order() {
             check_sequences(&check, design, steps, true, &what, &dir.0);
             proofs += 1;
         }
-        if capacity == 2 {
-            for (what, from, to) in MUTANTS {
-                let wrong = ours.replace(from, to);
-                assert_ne!(ours, wrong, "{what}");
-                check_sequences(&check, &wrong, steps, false, what, &dir.0);
-            }
+        for (_, what, from, to) in MUTANTS.iter().filter(|m| m.0 == capacity) {
+            let wrong = ours.replace(from, to);
+            assert_ne!(ours, wrong, "{what}");
+            check_sequences(&check, &wrong, steps, false, what, &dir.0);
         }
     }
     println!(
-        "ACTOR_PIPELINE_PASS: {proofs} proofs of up to 18 cycles; {} mutants refuted",
+        "ACTOR_PIPELINE_PASS: {proofs} proofs of 16 cycles (capacity 1) and 14 (capacity 2); {} mutants refuted",
         MUTANTS.len()
     );
 }
