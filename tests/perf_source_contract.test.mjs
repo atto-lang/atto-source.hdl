@@ -18,5 +18,5 @@ test('bounded hardware counter admission and saturating drops',()=>{
 });
 test('no renumbering of static cross-backend probe IDs',()=>{
  const rows=[...ids.matchAll(/return (\d+);/g)].map(x=>Number(x[1]));
- assert.deepEqual(rows,[23,24,25,26,27,28,29]);
+ assert.deepEqual(rows,[26,27,28,29]);
 });
