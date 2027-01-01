@@ -1,7 +1,7 @@
 //! The `int` profile: signed 64-bit `int`, `bool`, and several functions per
 //! file. Proofs over all inputs, against real tools, are in `circt.rs`.
 
-use atto_hdl::int_hir::{EvalError, IntTy, Value};
+use atto_hdl::int_hir::{EvalError, IntTy, Value, MAX_MULTIPLY_BITS};
 use atto_hdl::{compile, compile_int, parse_int, Emit};
 
 const CORE_TYPES: &str = include_str!("../../../core/types.atto");
@@ -125,8 +125,13 @@ fn sized_arithmetic_faults_exactly_when_the_result_leaves_the_type() {
         for (op, exact) in [
             ("+", (|a, b| a + b) as fn(i128, i128) -> i128),
             ("-", |a, b| a - b),
+            ("*", |a, b| a * b),
         ] {
             let source = format!("fnc f({name} a, {name} b): {name} {{ return a {op} b; }}");
+            if op == "*" && ty.bits > MAX_MULTIPLY_BITS {
+                assert_eq!(code(&source), "HDL_MULTIPLY_WIDTH", "{name}");
+                continue;
+            }
             let library = parse_int(&source).unwrap();
             for &a in &values {
                 for &b in &values {
@@ -191,6 +196,11 @@ fn a_literal_takes_the_type_its_context_needs() {
         ("return a + 1;", 11),
         ("return 1 + a;", 11),
         ("return 200 - (100 + a);", 90),
+        ("return a * 25;", 250),
+        ("return 25 * a;", 250),
+        ("return 5 * 5 * a;", 250),
+        ("return a * (a > 9 ? 2 : 3);", 20),
+        ("return (a > 9 ? 2 : 3) * 4;", 8),
         ("val u8 x = 200; return x + a;", 210),
         ("val x: u8 = 200; return x + a;", 210),
         ("const u8 x = 200; return x + a;", 210),
@@ -256,6 +266,13 @@ fn integer_types_do_not_mix() {
         ("HDL_LITERAL_RANGE", "return 18446744073709551616;"),
         ("HDL_CONSTANT_OVERFLOW", "return 200 + 100;"),
         ("HDL_CONSTANT_OVERFLOW", "return 1 - 2;"),
+        ("HDL_CONSTANT_OVERFLOW", "return 16 * 16;"),
+        // The steps of a literal must fit too, as with `+`.
+        ("HDL_CONSTANT_OVERFLOW", "return 16 * 16 * 0;"),
+        ("HDL_LITERAL_RANGE", "return a * 256;"),
+        ("HDL_LITERAL_RANGE", "return a * -1;"),
+        ("HDL_MISMATCH", "return a * b;"),
+        ("HDL_MISMATCH", "return a * c;"),
         ("HDL_CONSTANT_OVERFLOW", "const u8 x = 200; return x + 56;"),
         ("HDL_IDENT", "val u16 u8 = 1; return a;"),
     ] {
@@ -264,6 +281,39 @@ fn integer_types_do_not_mix() {
         );
         assert_eq!(code(&source), expected, "{body}");
     }
+}
+
+/// The width limit is on hardware, not on arithmetic the compiler does itself.
+#[test]
+fn wide_multiplication_needs_constants() {
+    let int = |v| Ok(Value::int(v));
+    for (body, expected) in [
+        ("return 1000 * 60 * 60;", int(3_600_000)),
+        ("return a + 2 * 3;", int(7)),
+        ("const k = 1024 * 1024; return k * k;", int(1 << 40)),
+        (
+            "return -3037000499 * 3037000499;",
+            int(-9223372030926249001),
+        ),
+    ] {
+        let source = format!("fnc f(int a): int {{ {body} }}");
+        assert_eq!(eval(&source, &[Value::int(1)]), expected, "{body}");
+    }
+    for (expected, body) in [
+        ("HDL_MULTIPLY_WIDTH", "return a * 2;"),
+        ("HDL_MULTIPLY_WIDTH", "return 2 * a;"),
+        ("HDL_MULTIPLY_WIDTH", "val x = 3; return x * 2;"),
+        ("HDL_MULTIPLY_WIDTH", "return (a > 0 ? 2 : 3) * 4;"),
+        ("HDL_MULTIPLY_WIDTH", "if a * a > 9 { return 1; } return 2;"),
+        ("HDL_CONSTANT_OVERFLOW", "return 3037000500 * 3037000500;"),
+    ] {
+        let source = format!("fnc f(int a): int {{ {body} }}");
+        assert_eq!(code(&source), expected, "{body}");
+    }
+    // This product does not even fit the compiler's own 128-bit integers.
+    let max = u64::MAX;
+    let source = format!("fnc f(): u64 {{ return {max} * {max}; }}");
+    assert_eq!(code(&source), "HDL_CONSTANT_OVERFLOW");
 }
 
 #[test]
@@ -290,6 +340,8 @@ fn precedence_and_spellings() {
         ("!false && false", false),
         ("!(false && false)", true),
         ("1 + 2 == 3 && 5 - 2 - 1 == 2", true),
+        ("1 + 2 * 3 == 7 && 2 * 3 + 1 == 7 && 9 - 2 * 3 == 3", true),
+        ("(1 + 2) * 3 == 9 && -2 * 3 == -6 && 2 * -3 == -6", true),
         ("- 3 < -2", true),
         ("-9223372036854775808 == -9223372036854775807 - 1", true),
         ("true != false == true", false),
@@ -371,7 +423,7 @@ fn unsupported_or_ill_typed_source_is_rejected() {
         ("HDL_CALL_UNSUPPORTED", "fnc f(): int { return types.g(); }"),
         ("HDL_RESERVED", "fnc module(): int { return 1; }"),
         ("HDL_IDENT", "fnc f(int true): int { return 1; }"),
-        ("HDL_TOKEN", "fnc f(int a): int { return a * 2; }"),
+        ("HDL_TOKEN", "fnc f(int a): int { return a / 2; }"),
         ("HDL_SYNTAX", "fnc f(int a): bool { return a <-1; }"),
         ("HDL_SYNTAX", "fnc f(int a): int { return a & 1; }"),
         ("HDL_SYNTAX", "fnc f(int a): int { return a; return a; }"),
@@ -418,6 +470,26 @@ fn a_fault_port_appears_only_where_arithmetic_can_overflow() {
          \x20   assign out_result = out_fault ? 64'sd0 : v_0;\n\
          endmodule\n"
     );
+    for (ty, expected) in [
+        (
+            "i8",
+            "    wire signed [15:0] t_0 = in_a * in_b;\n\
+             \x20   wire signed [7:0] v_0 = t_0[7:0];\n\
+             \x20   assign out_fault = (t_0[15:8] != {8{t_0[7]}});\n\
+             \x20   assign out_result = out_fault ? 8'sd0 : v_0;\n",
+        ),
+        (
+            "u16",
+            "    wire [31:0] t_0 = in_a * in_b;\n\
+             \x20   wire [15:0] v_0 = t_0[15:0];\n\
+             \x20   assign out_fault = (|t_0[31:16]);\n\
+             \x20   assign out_result = out_fault ? 16'd0 : v_0;\n",
+        ),
+    ] {
+        let source = format!("fnc f({ty} a, {ty} b): {ty} {{ return a * b; }}");
+        let output = compile_int(&source, Emit::SystemVerilog).unwrap();
+        assert!(output.contains(expected), "{output}");
+    }
 }
 
 /// The profiles stay separate: neither one accepts all of the other's source.
@@ -429,6 +501,10 @@ fn profiles_do_not_overlap() {
     assert_eq!(code("fnc f(u7 a): u7 { return a; }"), "HDL_TYPE");
     assert_eq!(code("fnc f(u8 a): u8 { return a & 1; }"), "HDL_SYNTAX");
     let error = compile(CORE_TYPES, Emit::SystemVerilog).unwrap_err();
+    assert_eq!(error.code, "HDL_TOKEN");
+    let product = "fnc f(u8 a, u8 b): u8 { return a * b; }";
+    parse_int(product).unwrap();
+    let error = compile(product, Emit::SystemVerilog).unwrap_err();
     assert_eq!(error.code, "HDL_TOKEN");
 }
 

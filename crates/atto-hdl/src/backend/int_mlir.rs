@@ -435,8 +435,8 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// One bit wider, with the same value.
-    fn extend(&mut self, a: &str, ty: IntTy) -> String {
+    /// `extra` bits wider, with the same value.
+    fn extend(&mut self, a: &str, ty: IntTy, extra: u32) -> String {
         let bits = ty.bits;
         let top = if ty.signed {
             self.op(format!(
@@ -446,7 +446,15 @@ impl<'a> Body<'a> {
         } else {
             self.constant(Value::Bool(false))
         };
-        self.op(format!("comb.concat {top}, {a} : i1, i{bits}"))
+        let top = self.repeat(top, extra);
+        self.op(format!("comb.concat {top}, {a} : i{extra}, i{bits}"))
+    }
+
+    fn repeat(&mut self, bit: String, times: u32) -> String {
+        if times == 1 {
+            return bit;
+        }
+        self.op(format!("comb.replicate {bit} : (i1) -> i{times}"))
     }
 
     /// Returns the value and, if it can fault, an `i1` set when it does.
@@ -465,21 +473,31 @@ impl<'a> Body<'a> {
                 let (a, fa) = self.value(lhs);
                 let (b, fb) = self.value(rhs);
                 let operands = self.either(fa, fb);
-                let (a, b) = (self.extend(&a, *ty), self.extend(&b, *ty));
-                let op = match op {
-                    ArithOp::Add => "add",
-                    ArithOp::Sub => "sub",
+                let bits = ty.bits;
+                // The exact result: one more bit, or twice as many.
+                let (op, extra) = match op {
+                    ArithOp::Add => ("add", 1),
+                    ArithOp::Sub => ("sub", 1),
+                    ArithOp::Mul => ("mul", bits),
                 };
-                let (bits, wide) = (ty.bits, ty.bits + 1);
+                let wide = bits + extra;
+                let (a, b) = (self.extend(&a, *ty, extra), self.extend(&b, *ty, extra));
                 let t = self.op(format!("comb.{op} {a}, {b} : i{wide}"));
                 let v = self.op(format!("comb.extract {t} from 0 : (i{wide}) -> i{bits}"));
-                // The exact result fits if the extra bit repeats the sign, or
-                // is zero for an unsigned type.
-                let mut fault = self.op(format!("comb.extract {t} from {bits} : (i{wide}) -> i1"));
+                // It fits if every extra bit repeats the sign, or is zero for
+                // an unsigned type.
+                let mut fault = self.op(format!(
+                    "comb.extract {t} from {bits} : (i{wide}) -> i{extra}"
+                ));
                 if ty.signed {
                     let high = bits - 1;
                     let sign = self.op(format!("comb.extract {t} from {high} : (i{wide}) -> i1"));
-                    fault = self.op(format!("comb.xor {fault}, {sign} : i1"));
+                    let sign = self.repeat(sign, extra);
+                    fault = self.op(format!("comb.xor {fault}, {sign} : i{extra}"));
+                }
+                if extra > 1 {
+                    let none = self.op(format!("hw.constant 0 : i{extra}"));
+                    fault = self.op(format!("comb.icmp ne {fault}, {none} : i{extra}"));
                 }
                 (v, self.either(operands, Some(fault)))
             }

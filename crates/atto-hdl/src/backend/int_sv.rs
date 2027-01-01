@@ -444,7 +444,7 @@ impl Body {
 
     /// Returns the value and the condition under which computing it faults.
     /// Both operands of an operator are names or literals of one type, so comparisons are
-    /// signed and the 65-bit wires below sign-extend their operands.
+    /// signed and the wider wires below sign-extend their operands.
     fn lower(&mut self, e: &Expr) -> (String, Option<String>) {
         match e {
             Expr::Input { name, .. } => (format!("in_{}", name), None),
@@ -460,23 +460,28 @@ impl Body {
                 let (b, fb) = self.lower(rhs);
                 let n = self.next;
                 self.next += 1;
-                let op = match op {
-                    ArithOp::Add => "+",
-                    ArithOp::Sub => "-",
+                let (bits, high) = (ty.bits, ty.bits - 1);
+                // The exact result: one more bit, or twice as many.
+                let (op, top) = match op {
+                    ArithOp::Add => ("+", bits),
+                    ArithOp::Sub => ("-", bits),
+                    ArithOp::Mul => ("*", 2 * bits - 1),
                 };
                 let sign = if ty.signed { "signed " } else { "" };
-                let (top, high) = (ty.bits, ty.bits - 1);
                 let _ = write!(
                     self.wires,
                     "    wire {sign}[{top}:0] t_{n} = {a} {op} {b};\n    \
                  wire {sign}[{high}:0] v_{n} = t_{n}[{high}:0];\n"
                 );
-                // One more bit holds the exact result. It fits if that bit
-                // repeats the sign, or is zero for an unsigned type.
-                let fault = if ty.signed {
-                    format!("(t_{n}[{top}] ^ t_{n}[{high}])")
-                } else {
-                    format!("t_{n}[{top}]")
+                // It fits if every extra bit repeats the sign, or is zero for
+                // an unsigned type.
+                let fault = match (ty.signed, top == bits) {
+                    (true, true) => format!("(t_{n}[{top}] ^ t_{n}[{high}])"),
+                    (false, true) => format!("t_{n}[{top}]"),
+                    (true, false) => {
+                        format!("(t_{n}[{top}:{bits}] != {{{bits}{{t_{n}[{high}]}}}})")
+                    }
+                    (false, false) => format!("(|t_{n}[{top}:{bits}])"),
                 };
                 (format!("v_{n}"), either(either(fa, fb), Some(fault)))
             }
