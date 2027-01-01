@@ -252,11 +252,11 @@ impl<'a> Parser<'a> {
             let where_at = self.take().at;
             self.take();
             let member = self.take();
-            if member.value != "bitXor" {
+            if member.value != "bit_xor" {
                 return fail(
                     "HDL_INTRINSIC",
                     member.at,
-                    "only Integer.bitXor is supported by this HDL subset",
+                    "only Integer.bit_xor is supported by this HDL subset",
                 );
             }
             if self.params.iter().any(|p| p.name == "Integer") {
@@ -275,7 +275,7 @@ impl<'a> Parser<'a> {
                 return fail(
                     "HDL_MISMATCH",
                     member.at,
-                    "Integer.bitXor requires equal unsigned bit widths",
+                    "Integer.bit_xor requires equal unsigned bit widths",
                 );
             }
             self.count_node(member.at)?;

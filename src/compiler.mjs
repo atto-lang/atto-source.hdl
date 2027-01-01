@@ -466,12 +466,12 @@ function parseHardwareSourceProfile(source, indexRootOnly) {
       fail('HDL_REMOVED_OPERATOR',peek(),'single caret is statement return, not an expression operator; use ^^ for bitwise XOR');
     if(peek().value==='Integer' && ts[i+1]?.value==='.') {
       const where=take();take();const member=take();
-      if(member.value!=='bitXor')
-        fail('HDL_INTRINSIC',member,'only Integer.bitXor is supported by this HDL subset');
+      if(member.value!=='bit_xor')
+        fail('HDL_INTRINSIC',member,'only Integer.bit_xor is supported by this HDL subset');
       if(symbols.has('Integer'))
         fail('HDL_INTRINSIC_SHADOW',where,'Integer intrinsic conflicts with an input named Integer');
       expect('(');const a=expression(depth+1);expect(',');const b=expression(depth+1);expect(')');
-      if(a.width!==b.width)fail('HDL_MISMATCH',member,'Integer.bitXor requires equal unsigned bit widths');
+      if(a.width!==b.width)fail('HDL_MISMATCH',member,'Integer.bit_xor requires equal unsigned bit widths');
       if(++expressionNodes>MAX_EXPR_NODES)fail('HDL_EXPR_LIMIT',member,'expression too complex');
       return {kind:'binary',op:'^',left:a,right:b,width:a.width};
     }

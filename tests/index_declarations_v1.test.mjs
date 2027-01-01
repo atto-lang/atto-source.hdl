@@ -118,7 +118,7 @@ test('all unsigned bitwise and arithmetic lineage compositions preserve occurren
     domain.push([a+op+'('+b+other+c+')',expected]);
   }
   for(const [a,ra] of atoms)for(const [b,rb] of atoms)
-    domain.push(['Integer.bitXor('+a+','+b+')',[...ra,...rb]]);
+    domain.push(['Integer.bit_xor('+a+','+b+')',[...ra,...rb]]);
   let cases=0;
   for(let w=1;w<=64;w++)for(const [expr,expected] of domain){
     const t='u'+w, id='f/2';

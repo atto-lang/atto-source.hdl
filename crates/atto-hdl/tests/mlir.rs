@@ -65,7 +65,7 @@ fn operators_constants_and_precedence() {
 fn header_spellings_lower_identically() {
     let forms = [
         "fnc f(u16 x, u16 y): u16 { return x ^^ y; }",
-        "fnc f(u16 x, u16 y) -> u16 { return Integer.bitXor(x, y); }",
+        "fnc f(u16 x, u16 y) -> u16 { return Integer.bit_xor(x, y); }",
         "fnc f(u16 x, u16 y): infer { ^ x ^^ y; }",
         "u16 <- f(u16 x, u16 y) { return x ^^ y; }",
         "u16 \u{2022} f(u16 x, u16 y) begin return x ^^ y; end.",
