@@ -219,6 +219,7 @@ impl Expr {
         let empty = Library {
             functions: vec![],
             actors: vec![],
+            pipelines: vec![],
         };
         closed(self).then(|| {
             empty.eval(
@@ -305,8 +306,10 @@ pub enum Turn {
         yes: Box<Turn>,
         no: Box<Turn>,
     },
-    /// The result, and the new value of every state field in order.
-    Done { reply: Expr, state: Vec<Expr> },
+    /// One value per output. In a `handle_state` callback these are its result
+    /// and the new value of every state field; in an [`Emission`], whether to
+    /// emit and then every field.
+    Done(Vec<Expr>),
 }
 
 impl Turn {
@@ -314,7 +317,7 @@ impl Turn {
         match self {
             Turn::Let { body, .. } => body.ty(),
             Turn::If { yes, .. } => yes.ty(),
-            Turn::Done { reply, .. } => reply.ty(),
+            Turn::Done(values) => values[0].ty(),
         }
     }
 
@@ -322,7 +325,7 @@ impl Turn {
         match self {
             Turn::Let { value, body, .. } => value.may_fault() || body.may_fault(),
             Turn::If { cond, yes, no } => cond.may_fault() || yes.may_fault() || no.may_fault(),
-            Turn::Done { reply, state } => reply.may_fault() || state.iter().any(Expr::may_fault),
+            Turn::Done(values) => values.iter().any(Expr::may_fault),
         }
     }
 
@@ -330,10 +333,7 @@ impl Turn {
         1 + match self {
             Turn::Let { value, body, .. } => value.depth().max(body.depth()),
             Turn::If { cond, yes, no } => cond.depth().max(yes.depth()).max(no.depth()),
-            Turn::Done { reply, state } => {
-                let state = state.iter().map(Expr::depth).max().unwrap_or(0);
-                reply.depth().max(state) - 1
-            }
+            Turn::Done(values) => values.iter().map(Expr::depth).max().unwrap_or(1) - 1,
         }
     }
 
@@ -348,9 +348,8 @@ impl Turn {
                 yes.for_each_call(visit);
                 no.for_each_call(visit);
             }
-            Turn::Done { reply, state } => {
-                reply.for_each_call(visit);
-                for e in state {
+            Turn::Done(values) => {
+                for e in values {
                     e.for_each_call(visit);
                 }
             }
@@ -370,7 +369,7 @@ impl Turn {
                 yes: Box::new(yes.into_expr()),
                 no: Box::new(no.into_expr()),
             },
-            Turn::Done { reply, .. } => reply,
+            Turn::Done(mut values) => values.swap_remove(0),
         }
     }
 }
@@ -381,7 +380,18 @@ pub struct StateField {
     pub initial: Value,
 }
 
-/// A serial actor: one module with a mailbox, state registers and a reply.
+/// What a pipeline stage passes on, decided after its `handle_state` callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Emission {
+    /// The variable holding the result of the callback, if there is one.
+    pub result: Option<String>,
+    /// Fields of the emitted message class.
+    pub message: Vec<Param>,
+    pub body: Turn,
+}
+
+/// A serial actor: one module with a mailbox, state registers and one slot for
+/// its reply or emitted message.
 /// Its turn reads inputs `mail_<field>` and `state_<field>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor {
@@ -391,6 +401,8 @@ pub struct Actor {
     pub message: Vec<Param>,
     pub state: Vec<StateField>,
     pub turn: Turn,
+    /// `None` if the actor answers with the result of `turn` instead.
+    pub emission: Option<Emission>,
 }
 
 impl Actor {
@@ -407,6 +419,17 @@ impl Actor {
         mail.chain(state).collect()
     }
 }
+
+/// Actors connected in order: what one emits, the next receives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pipeline {
+    pub name: String,
+    /// Names of the actors. Each position is an instance of its own.
+    pub stages: Vec<String>,
+}
+
+/// What a stage emitted, if anything, and its new state.
+pub type Emitted = (Option<Vec<Value>>, Vec<Value>);
 
 /// Names in scope while evaluating one function.
 #[derive(Clone, Copy)]
@@ -440,6 +463,7 @@ impl Env<'_> {
 pub struct Library {
     pub(crate) functions: Vec<Function>,
     pub(crate) actors: Vec<Actor>,
+    pub(crate) pipelines: Vec<Pipeline>,
 }
 
 impl Library {
@@ -457,32 +481,74 @@ impl Library {
         self.actors.iter().find(|a| a.name == name)
     }
 
+    pub fn pipelines(&self) -> &[Pipeline] {
+        &self.pipelines
+    }
+
     /// Reference semantics of one turn: the reply and the new state, or a
-    /// fault, which leaves the state as it was. `None` if there is no such
-    /// actor.
+    /// fault, which leaves the state as it was. `None` if no such actor
+    /// answers requests.
     pub fn evaluate_turn(
         &self,
         actor: &str,
         state: &[Value],
         message: &[Value],
     ) -> Option<Result<(Value, Vec<Value>), EvalError>> {
+        let actor = self.actor(actor).filter(|a| a.emission.is_none())?;
+        let turn = self.with_inputs(actor, state, message, |env| {
+            self.take_turn(&actor.turn, env)
+        });
+        Some(turn.map(|mut values: Vec<Value>| (values.remove(0), values)))
+    }
+
+    /// As [`Library::evaluate_turn`], for an actor that emits.
+    pub fn evaluate_emission(
+        &self,
+        actor: &str,
+        state: &[Value],
+        message: &[Value],
+    ) -> Option<Result<Emitted, EvalError>> {
         let actor = self.actor(actor)?;
+        let emission = actor.emission.as_ref()?;
+        Some(self.with_inputs(actor, state, message, |env| {
+            let mut state = self.take_turn(&actor.turn, env)?;
+            let result = Bound {
+                name: emission.result.as_deref().unwrap_or(""),
+                value: state.remove(0),
+                outer: None,
+            };
+            let env = Env {
+                local: Some(&result),
+                ..env
+            };
+            let mut fields = self.take_turn(&emission.body, env)?;
+            let emits = fields.remove(0) == Value::Bool(true);
+            Ok((emits.then_some(fields), state))
+        }))
+    }
+
+    fn with_inputs<T>(
+        &self,
+        actor: &Actor,
+        state: &[Value],
+        message: &[Value],
+        run: impl FnOnce(Env) -> Result<T, EvalError>,
+    ) -> Result<T, EvalError> {
         let params = actor.turn_inputs();
         let given: Vec<Value> = message.iter().chain(state).copied().collect();
         let fits = params.iter().zip(&given).all(|(p, v)| v.fits(p.ty));
         if message.len() != actor.message.len() || given.len() != params.len() || !fits {
-            return Some(Err(EvalError::BadInput));
+            return Err(EvalError::BadInput);
         }
         let names = params.iter().map(|p| p.name.as_str());
         let inputs: Vec<(&str, Value)> = names.zip(given).collect();
-        let env = Env {
+        run(Env {
             inputs: &inputs,
             local: None,
-        };
-        Some(self.take_turn(&actor.turn, env))
+        })
     }
 
-    fn take_turn(&self, turn: &Turn, env: Env) -> Result<(Value, Vec<Value>), EvalError> {
+    fn take_turn(&self, turn: &Turn, env: Env) -> Result<Vec<Value>, EvalError> {
         match turn {
             Turn::Let { name, value, body } => {
                 let local = Bound {
@@ -500,12 +566,7 @@ impl Library {
                 let taken = self.eval(cond, env)? == Value::Bool(true);
                 self.take_turn(if taken { yes } else { no }, env)
             }
-            Turn::Done { reply, state } => {
-                let reply = self.eval(reply, env)?;
-                let state: Result<Vec<Value>, EvalError> =
-                    state.iter().map(|e| self.eval(e, env)).collect();
-                Ok((reply, state?))
-            }
+            Turn::Done(values) => values.iter().map(|e| self.eval(e, env)).collect(),
         }
     }
 
