@@ -5,9 +5,9 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 const pins = {
   "identity": "40aa48e5508c8fe24aa5ef7ebe2bde73aaad0b57",
-  "byte_bounds": "3c8544bb4e8d87fe63b1284a627913aea6d91527",
-  "size_math": "ae7bc1a9200e02635b0ab9d26438f10385564067",
-  "u32_endian": "92297c9df0169ab63197faf74f45af39ae5b7091"
+  "byte_bounds": "4e15e8ba58a579c36b87f61c7bfe5572ef966522",
+  "size_math": "5b67c0ef7dfc8b76bd95b6e29d2f4cb3c60ae363",
+  "u32_endian": "d23383bb656935605683f4afc1f5c88e3300cb50"
 };
 for(const [name,sha] of Object.entries(pins)) {
   test('canonical core exact blob: '+name,()=>{
