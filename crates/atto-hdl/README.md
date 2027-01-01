@@ -61,8 +61,47 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
   count as one yet. Shadowing is an error, and variables end with their block
   or arm. Statements and arms nest or follow each other at most 64 deep.
-* Not supported yet: mutable variables, imports, multiplication and division,
-  and clocked state.
+* Not supported yet: mutable variables, imports, multiplication and division.
+
+### Clocked actors
+
+A file in the `int` profile may also define serial actors. Each becomes one
+clocked module, following atto-spec `proposals/clocked-hardware-actors-v1.md`:
+
+```atto
+define class Add implements UnaryRequest<int> as
+  const int amount;
+end
+
+#[mailbox_capacity(2)]
+define serial actor Accumulator as
+  state {
+    let int total: 0
+  }
+
+  receive(ActorMail<Add> mail): int ::
+    return self.handle_state(critical-write |s| -> {
+      s.total = s.total + mail.value.amount;
+      return s.total
+    })
+  end
+end
+```
+
+* `ores_Accumulator` has one clock, a synchronous active-high reset, and
+  ready/valid ports for messages (`in_*`) and replies (`out_*`). It completes
+  at most one turn per cycle. `ores_Accumulator_turn` is the logic of one turn.
+* A turn that overflows changes no state, replies with `out_error`, and raises
+  `fault`. The actor then waits for `restart` with its queued mail intact.
+* `mailbox_capacity` is required, from 1 to 64. The mailbox is made of
+  registers, so a large one is expensive.
+* `receive` returns one `handle_state` callback, `critical-write` or
+  `critical-read`. Inside a statement conditional, every arm must return; an
+  assignment cannot fall through past `fi`.
+* Messages are classes that implement `UnaryRequest<int>` or
+  `UnaryRequest<bool>`. Fields are `int` or `bool`.
+* Not supported yet: sending to other actors, one-way messages, turns of
+  several cycles, and integers of other widths.
 
 ## Evidence
 

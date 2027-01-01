@@ -156,7 +156,10 @@ impl Expr {
                 Expr::Input { .. } | Expr::Local { .. } | Expr::Call { .. }
             ) && e.children().into_iter().all(closed)
         }
-        let empty = Library { functions: vec![] };
+        let empty = Library {
+            functions: vec![],
+            actors: vec![],
+        };
         closed(self).then(|| {
             empty.eval(
                 self,
@@ -229,6 +232,122 @@ impl Function {
     }
 }
 
+/// What one statement block does: bind variables, choose arms, then return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Let {
+        name: String,
+        value: Expr,
+        body: Box<Turn>,
+    },
+    If {
+        cond: Expr,
+        yes: Box<Turn>,
+        no: Box<Turn>,
+    },
+    /// The result, and the new value of every state field in order.
+    Done { reply: Expr, state: Vec<Expr> },
+}
+
+impl Turn {
+    pub fn ty(&self) -> Ty {
+        match self {
+            Turn::Let { body, .. } => body.ty(),
+            Turn::If { yes, .. } => yes.ty(),
+            Turn::Done { reply, .. } => reply.ty(),
+        }
+    }
+
+    pub fn may_fault(&self) -> bool {
+        match self {
+            Turn::Let { value, body, .. } => value.may_fault() || body.may_fault(),
+            Turn::If { cond, yes, no } => cond.may_fault() || yes.may_fault() || no.may_fault(),
+            Turn::Done { reply, state } => reply.may_fault() || state.iter().any(Expr::may_fault),
+        }
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        1 + match self {
+            Turn::Let { value, body, .. } => value.depth().max(body.depth()),
+            Turn::If { cond, yes, no } => cond.depth().max(yes.depth()).max(no.depth()),
+            Turn::Done { reply, state } => {
+                let state = state.iter().map(Expr::depth).max().unwrap_or(0);
+                reply.depth().max(state) - 1
+            }
+        }
+    }
+
+    pub(crate) fn for_each_call(&mut self, visit: &mut impl FnMut(&str, &mut bool)) {
+        match self {
+            Turn::Let { value, body, .. } => {
+                value.for_each_call(visit);
+                body.for_each_call(visit);
+            }
+            Turn::If { cond, yes, no } => {
+                cond.for_each_call(visit);
+                yes.for_each_call(visit);
+                no.for_each_call(visit);
+            }
+            Turn::Done { reply, state } => {
+                reply.for_each_call(visit);
+                for e in state {
+                    e.for_each_call(visit);
+                }
+            }
+        }
+    }
+
+    /// The result alone, as one expression: the body of a function.
+    pub(crate) fn into_expr(self) -> Expr {
+        match self {
+            Turn::Let { name, value, body } => Expr::Let {
+                name,
+                value: Box::new(value),
+                body: Box::new(body.into_expr()),
+            },
+            Turn::If { cond, yes, no } => Expr::If {
+                cond: Box::new(cond),
+                yes: Box::new(yes.into_expr()),
+                no: Box::new(no.into_expr()),
+            },
+            Turn::Done { reply, .. } => reply,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateField {
+    pub name: String,
+    pub initial: Value,
+}
+
+/// A serial actor: one module with a mailbox, state registers and a reply.
+/// Its turn reads inputs `mail_<field>` and `state_<field>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Actor {
+    pub name: String,
+    pub capacity: usize,
+    /// Fields of the message class.
+    pub message: Vec<Param>,
+    pub state: Vec<StateField>,
+    pub turn: Turn,
+}
+
+impl Actor {
+    /// Inputs of the turn logic: the message, then the state.
+    pub fn turn_inputs(&self) -> Vec<Param> {
+        let mail = self.message.iter().map(|p| Param {
+            name: format!("mail_{}", p.name),
+            ty: p.ty,
+        });
+        let state = self.state.iter().map(|s| Param {
+            name: format!("state_{}", s.name),
+            ty: s.initial.ty(),
+        });
+        mail.chain(state).collect()
+    }
+}
+
 /// Names in scope while evaluating one function.
 #[derive(Clone, Copy)]
 struct Env<'a> {
@@ -260,6 +379,7 @@ impl Env<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Library {
     pub(crate) functions: Vec<Function>,
+    pub(crate) actors: Vec<Actor>,
 }
 
 impl Library {
@@ -268,6 +388,65 @@ impl Library {
     }
     pub fn function(&self, name: &str) -> Option<&Function> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn actors(&self) -> &[Actor] {
+        &self.actors
+    }
+    pub fn actor(&self, name: &str) -> Option<&Actor> {
+        self.actors.iter().find(|a| a.name == name)
+    }
+
+    /// Reference semantics of one turn: the reply and the new state, or a
+    /// fault, which leaves the state as it was. `None` if there is no such
+    /// actor.
+    pub fn evaluate_turn(
+        &self,
+        actor: &str,
+        state: &[Value],
+        message: &[Value],
+    ) -> Option<Result<(Value, Vec<Value>), EvalError>> {
+        let actor = self.actor(actor)?;
+        let params = actor.turn_inputs();
+        let given: Vec<Value> = message.iter().chain(state).copied().collect();
+        let types = params.iter().map(|p| p.ty);
+        if message.len() != actor.message.len() || !types.eq(given.iter().map(|v| v.ty())) {
+            return Some(Err(EvalError::BadInput));
+        }
+        let names = params.iter().map(|p| p.name.as_str());
+        let inputs: Vec<(&str, Value)> = names.zip(given).collect();
+        let env = Env {
+            inputs: &inputs,
+            local: None,
+        };
+        Some(self.take_turn(&actor.turn, env))
+    }
+
+    fn take_turn(&self, turn: &Turn, env: Env) -> Result<(Value, Vec<Value>), EvalError> {
+        match turn {
+            Turn::Let { name, value, body } => {
+                let local = Bound {
+                    name,
+                    value: self.eval(value, env)?,
+                    outer: env.local,
+                };
+                let env = Env {
+                    local: Some(&local),
+                    ..env
+                };
+                self.take_turn(body, env)
+            }
+            Turn::If { cond, yes, no } => {
+                let taken = self.eval(cond, env)? == Value::Bool(true);
+                self.take_turn(if taken { yes } else { no }, env)
+            }
+            Turn::Done { reply, state } => {
+                let reply = self.eval(reply, env)?;
+                let state: Result<Vec<Value>, EvalError> =
+                    state.iter().map(|e| self.eval(e, env)).collect();
+                Ok((reply, state?))
+            }
+        }
     }
 
     /// Reference semantics of one function, on arguments in parameter

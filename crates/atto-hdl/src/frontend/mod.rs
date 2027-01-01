@@ -28,7 +28,7 @@ pub fn parse(text: &str) -> Result<Module, HdlError> {
             );
         }
         let tokens = lexer::lex(&src, false)?;
-        lexer::reject_declarations(&tokens)?;
+        lexer::reject_declarations(&tokens, false)?;
         parser::parse_module(&tokens)
     })();
     result.map_err(|f| to_error(text, f))
@@ -38,7 +38,7 @@ pub fn parse(text: &str) -> Result<Module, HdlError> {
 pub fn parse_int(text: &str) -> Result<Library, HdlError> {
     let src = source::admit(text).map_err(|f| to_error(text, f))?;
     let result = lexer::lex(&src, true).and_then(|tokens| {
-        lexer::reject_declarations(&tokens)?;
+        lexer::reject_declarations(&tokens, true)?;
         int_parser::parse_library(&tokens)
     });
     result.map_err(|f| to_error(text, f))

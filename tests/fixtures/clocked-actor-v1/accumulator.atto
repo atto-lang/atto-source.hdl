@@ -1,0 +1,17 @@
+define class Add implements UnaryRequest<int> as
+  const int amount;
+end
+
+#[mailbox_capacity(2)]
+define serial actor Accumulator as
+  state {
+    let int total: 0
+  }
+
+  receive(ActorMail<Add> mail): int ::
+    return self.handle_state(critical-write |s| -> {
+      s.total = s.total + mail.value.amount;
+      return s.total
+    })
+  end
+end

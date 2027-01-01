@@ -1,12 +1,14 @@
-//! Parser for the `int` profile: one or more functions over `int` and `bool`,
-//! each returning on every path. The JavaScript reference has no
+//! Parser for the `int` profile: functions and serial actors over `int` and
+//! `bool`, each returning on every path. The JavaScript reference has no
 //! such profile, so nothing here affects parity.
 
 use super::lexer::{Token, EOF};
 use super::parser::{is_ident, rtl_ident};
 use crate::error::{fail, Fail};
 use crate::hir::MAX_EXPR_DEPTH;
-use crate::int_hir::{ArithOp, CmpOp, Expr, Function, Library, LogicOp, Param, Ty, Value};
+use crate::int_hir::{
+    Actor, ArithOp, CmpOp, Expr, Function, Library, LogicOp, Param, StateField, Turn, Ty, Value,
+};
 
 const MAX_PARAMS: usize = 16;
 const MAX_EXPR_NODES: usize = 1024;
@@ -46,6 +48,28 @@ const KEYWORDS: &[&str] = &[
 /// Bounds on the hardware that calls can multiply into.
 const MAX_CALL_DEPTH: usize = 64;
 const MAX_INSTANCES: usize = 4096;
+/// Every queued message is held in registers.
+const MAX_MAILBOX: usize = 64;
+
+/// `define class Add implements UnaryRequest<int> as const int amount; end`
+struct Message {
+    name: String,
+    fields: Vec<Param>,
+    reply: Ty,
+}
+
+/// An actor up to the argument of `self.handle_state(`.
+struct ActorHeader {
+    name: String,
+    at: usize,
+    capacity: usize,
+    state: Vec<StateField>,
+    /// Name of the `receive` parameter, and its message class.
+    mail: String,
+    message: (usize, String),
+    reply: Ty,
+    body: usize,
+}
 
 /// A declared header. Bodies are parsed once every header is known, so
 /// functions may be called before they are declared.
@@ -65,6 +89,67 @@ struct Parser<'a> {
     nodes: usize,
     /// Variables in scope, innermost last.
     locals: Vec<(String, Binding)>,
+    /// Set inside `handle_state`.
+    actor: Option<Scope<'a>>,
+}
+
+struct Scope<'a> {
+    mail: &'a str,
+    message: &'a Message,
+    /// The callback parameter.
+    alias: String,
+    writable: bool,
+    /// The current value of each field.
+    state: Vec<(String, Expr)>,
+    /// Assignments so far, which name the variables holding new values.
+    writes: usize,
+}
+
+/// What both conditionals in expressions and in statements are built from.
+trait Branch {
+    fn ty(&self) -> Ty;
+    fn bind(name: String, value: Expr, body: Self) -> Self;
+    fn choose(cond: Expr, yes: Self, no: Self) -> Self;
+}
+
+impl Branch for Expr {
+    fn ty(&self) -> Ty {
+        Expr::ty(self)
+    }
+    fn bind(name: String, value: Expr, body: Self) -> Self {
+        Expr::Let {
+            name,
+            value: Box::new(value),
+            body: Box::new(body),
+        }
+    }
+    fn choose(cond: Expr, yes: Self, no: Self) -> Self {
+        Expr::If {
+            cond: Box::new(cond),
+            yes: Box::new(yes),
+            no: Box::new(no),
+        }
+    }
+}
+
+impl Branch for Turn {
+    fn ty(&self) -> Ty {
+        Turn::ty(self)
+    }
+    fn bind(name: String, value: Expr, body: Self) -> Self {
+        Turn::Let {
+            name,
+            value,
+            body: Box::new(body),
+        }
+    }
+    fn choose(cond: Expr, yes: Self, no: Self) -> Self {
+        Turn::If {
+            cond,
+            yes: Box::new(yes),
+            no: Box::new(no),
+        }
+    }
 }
 
 enum Binding {
@@ -82,6 +167,7 @@ impl<'a> Parser<'a> {
             params: &[],
             nodes: 0,
             locals: Vec::new(),
+            actor: None,
         }
     }
 }
@@ -96,6 +182,10 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
         p.expect(";")?;
     }
     let mut signatures: Vec<Signature> = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
+    let mut headers: Vec<ActorHeader> = Vec::new();
+    // Names of generated modules, and of message classes.
+    let mut names: Vec<String> = Vec::new();
     loop {
         if p.is("use") || p.is("namespace") {
             return fail(
@@ -108,23 +198,41 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                 "namespace header must occur once before all declarations",
             );
         }
-        if p.is(EOF) && !signatures.is_empty() {
+        if p.is(EOF) && !(signatures.is_empty() && headers.is_empty()) {
             break;
         }
         let at = p.peek().at;
-        let f = p.signature()?;
-        if signatures.iter().any(|g| g.name == f.name) {
-            return fail("HDL_DUPLICATE", at, format!("duplicate fnc {}", f.name));
+        let first = names.len();
+        if p.is("#") || p.is("define") || p.is("pub") && p.next_is("define") {
+            match p.definition()? {
+                Definition::Message(m) => {
+                    names.push(m.name.clone());
+                    messages.push(m);
+                }
+                Definition::Actor(a) => {
+                    names.push(a.name.clone());
+                    names.push(format!("{}_turn", a.name));
+                    headers.push(a);
+                }
+            }
+        } else {
+            let f = p.signature()?;
+            names.push(f.name.clone());
+            signatures.push(f);
+            p.skip("{", "}")?;
         }
-        signatures.push(f);
-        p.skip_body()?;
+        for k in first..names.len() {
+            if names[..k].contains(&names[k]) {
+                return fail("HDL_DUPLICATE", at, format!("duplicate name {}", names[k]));
+            }
+        }
     }
     let mut functions = Vec::new();
     for f in &signatures {
         let mut p = Parser::at(ts, f.body);
         (p.signatures, p.params) = (&signatures, &f.params);
         let at = p.peek().at;
-        let body = p.block(0)?;
+        let body = p.block(0)?.into_expr();
         p.expect("}")?;
         if body.ty() != f.returns {
             let detail = format!("fnc {} returns {}", f.name, spell(f.returns));
@@ -139,13 +247,41 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
             body,
         });
     }
-    link(&mut functions, |k| ts[signatures[k].body].at)?;
-    Ok(Library { functions })
+    let sizes = link(&mut functions, |k| ts[signatures[k].body].at)?;
+    let mut actors = Vec::new();
+    for h in headers {
+        let mut p = Parser::at(ts, h.body);
+        p.signatures = &signatures;
+        let mut turn = p.handler(&h, &messages)?;
+        if turn.depth() > MAX_EXPR_DEPTH {
+            return fail("HDL_DEPTH", h.at, "constructed expression AST depth limit");
+        }
+        let mut instances = 0;
+        turn.for_each_call(&mut |name, flag| {
+            let k = functions.iter().position(|f| f.name == name);
+            let k = k.expect("bound call");
+            *flag = functions[k].body.may_fault();
+            instances += sizes[k] + 1;
+        });
+        if instances > MAX_INSTANCES {
+            return fail("HDL_CALL_LIMIT", h.at, "too many nested call instances");
+        }
+        let message = messages.iter().find(|m| m.name == h.message.1);
+        actors.push(Actor {
+            name: h.name,
+            capacity: h.capacity,
+            message: message.expect("bound message").fields.clone(),
+            state: h.state,
+            turn,
+        });
+    }
+    Ok(Library { functions, actors })
 }
 
 /// Reject recursion, bound the instance hierarchy, and record which calls can
-/// fault. Callees are finished before their callers.
-fn link(functions: &mut [Function], at: impl Fn(usize) -> usize) -> Result<(), Fail> {
+/// fault. Callees are finished before their callers. Returns the number of
+/// instances below each function.
+fn link(functions: &mut [Function], at: impl Fn(usize) -> usize) -> Result<Vec<usize>, Fail> {
     let names: Vec<String> = functions.iter().map(|f| f.name.clone()).collect();
     let index = |name: &str| names.iter().position(|n| n == name).expect("bound call");
     let callees: Vec<Vec<usize>> = functions
@@ -184,7 +320,12 @@ fn link(functions: &mut [Function], at: impl Fn(usize) -> usize) -> Result<(), F
             .body
             .for_each_call(&mut |name, flag| *flag = faults[index(name)]);
     }
-    Ok(())
+    Ok(done.into_iter().flatten().map(|(_, n)| n).collect())
+}
+
+enum Definition {
+    Message(Message),
+    Actor(ActorHeader),
 }
 
 impl<'a> Parser<'a> {
@@ -268,33 +409,374 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn skip_body(&mut self) -> Result<(), Fail> {
+    /// Skip to just after the closer of an already opened pair.
+    fn skip(&mut self, open: &str, close: &str) -> Result<(), Fail> {
         let mut depth = 1;
         while depth > 0 {
             if self.is(EOF) {
-                return self.expect("}");
+                return self.expect(close);
             }
-            match self.take().value.as_str() {
-                "{" => depth += 1,
-                "}" => depth -= 1,
-                _ => {}
+            let v = &self.take().value;
+            if v == open {
+                depth += 1;
+            } else if v == close {
+                depth -= 1;
             }
         }
         Ok(())
     }
 
+    fn next_is(&self, v: &str) -> bool {
+        self.ts.get(self.i + 1).is_some_and(|t| t.value == v)
+    }
+
+    /// `;`, which may be left out just before a closer (chapter 16).
+    fn end_statement(&mut self) -> Result<(), Fail> {
+        if self.is("}") || self.is("fi") || self.is("end") {
+            return Ok(());
+        }
+        self.expect(";")
+    }
+
+    /// A message class, or a serial actor with its attribute.
+    fn definition(&mut self) -> Result<Definition, Fail> {
+        let mut capacity = None;
+        while self.is("#") {
+            let at = self.take().at;
+            self.expect("[")?;
+            let name = self.take();
+            if name.value != "mailbox_capacity" || capacity.is_some() {
+                let detail = "only one mailbox_capacity attribute is supported";
+                return fail("HDL_ATTRIBUTE", name.at, detail);
+            }
+            self.expect("(")?;
+            let n = self.take().value.parse().unwrap_or(0);
+            if !(1..=MAX_MAILBOX).contains(&n) {
+                let detail = format!("mailbox_capacity must be 1 to {MAX_MAILBOX}");
+                return fail("HDL_MAILBOX_CAPACITY", at, detail);
+            }
+            self.expect(")")?;
+            self.expect("]")?;
+            capacity = Some(n);
+        }
+        self.eat("pub");
+        self.expect("define")?;
+        self.eat("pub");
+        let kind = self.take();
+        if kind.value == "class" && capacity.is_none() {
+            return self.message().map(Definition::Message);
+        }
+        if kind.value == "actor" {
+            let detail = "a hardware actor handles one message at a time: declare it serial";
+            return fail("HDL_ACTOR_SERIAL", kind.at, detail);
+        }
+        if kind.value != "serial" || !self.is("actor") {
+            let detail = "only message classes and serial actors can be defined";
+            return fail("HDL_ACTOR_UNSUPPORTED", kind.at, detail);
+        }
+        self.take();
+        let Some(capacity) = capacity else {
+            let detail = "a hardware actor needs #[mailbox_capacity(n)]";
+            return fail("HDL_MAILBOX_CAPACITY", kind.at, detail);
+        };
+        self.actor_header(capacity).map(Definition::Actor)
+    }
+
+    fn message(&mut self) -> Result<Message, Fail> {
+        let name = self.ident()?;
+        let mode = self.peek().at;
+        if !(self.eat("implements") && self.eat("UnaryRequest") && self.eat("<")) {
+            let detail = "a message class must implement UnaryRequest<int> or UnaryRequest<bool>";
+            return fail("HDL_MESSAGE_MODE", mode, detail);
+        }
+        let reply = self.ty()?;
+        self.expect(">")?;
+        self.expect("as")?;
+        let mut fields = Vec::new();
+        while !self.eat("end") {
+            let at = self.peek().at;
+            if !self.eat("const") {
+                self.eat("val");
+            }
+            self.param(&mut fields)?;
+            // `in_valid` and `in_ready` are ports of every actor.
+            if fields
+                .last()
+                .is_some_and(|f| f.name == "valid" || f.name == "ready")
+            {
+                let detail = "a message field cannot be called valid or ready";
+                return fail("HDL_RESERVED_NAME", at, detail);
+            }
+            self.end_statement()?;
+        }
+        Ok(Message {
+            name,
+            fields,
+            reply,
+        })
+    }
+
+    fn actor_header(&mut self, capacity: usize) -> Result<ActorHeader, Fail> {
+        let at = self.peek().at;
+        let name = self.ident()?;
+        self.expect("as")?;
+        let mut state = Vec::new();
+        if self.eat("state") {
+            self.expect("{")?;
+            while !self.eat("}") {
+                self.state_field(&mut state)?;
+            }
+        }
+        if matches!(self.peek().value.as_str(), "susp" | "suspends") {
+            let detail = "a hardware turn completes on one clock edge and cannot suspend";
+            return fail("HDL_ACTOR_SUSPENDS", self.peek().at, detail);
+        }
+        self.expect("receive")?;
+        self.expect("(")?;
+        // `ActorMail<Add> mail` or `mail: ActorMail<Add>`.
+        let labelled = if self.next_is(":") {
+            let mail = self.ident()?;
+            self.expect(":")?;
+            Some(mail)
+        } else {
+            None
+        };
+        self.expect("ActorMail")?;
+        self.expect("<")?;
+        let message = (self.peek().at, self.ident()?);
+        self.expect(">")?;
+        let mail = match labelled {
+            Some(mail) => mail,
+            None => self.ident()?,
+        };
+        self.expect(")")?;
+        if !self.eat("->") {
+            self.expect(":")?;
+        }
+        let reply = self.ty()?;
+        let close = if self.eat("{") {
+            "}"
+        } else {
+            self.expect(":")?;
+            self.expect(":")?;
+            "end"
+        };
+        for word in ["return", "self", ".", "handle_state", "("] {
+            self.expect(word)?;
+        }
+        let body = self.i;
+        self.skip("(", ")")?;
+        self.end_statement()?;
+        self.expect(close)?;
+        self.expect("end")?;
+        Ok(ActorHeader {
+            name,
+            at,
+            capacity,
+            state,
+            mail,
+            message,
+            reply,
+            body,
+        })
+    }
+
+    /// `let int total: 0`, `let int total = 0` or `let total: int = 0`.
+    fn state_field(&mut self, state: &mut Vec<StateField>) -> Result<(), Fail> {
+        self.expect("let")?;
+        let mut fields = Vec::new();
+        let at = self.peek().at;
+        self.param(&mut fields)?;
+        let field = fields.remove(0);
+        if state.iter().any(|s| s.name == field.name) {
+            return fail(
+                "HDL_DUPLICATE",
+                at,
+                format!("duplicate field {}", field.name),
+            );
+        }
+        if state.len() >= MAX_PARAMS {
+            return fail("HDL_ARITY", at, "too many state fields");
+        }
+        if !self.eat(":") {
+            self.expect("=")?;
+        }
+        let value = self.expression(0)?;
+        self.require(&value, field.ty, at)?;
+        self.end_statement()?;
+        match value.constant() {
+            Some(Ok(initial)) => state.push(StateField {
+                name: field.name,
+                initial,
+            }),
+            Some(Err(_)) => {
+                return fail("HDL_CONSTANT_OVERFLOW", at, "constant exceeds signed i64")
+            }
+            None => {
+                let detail = "a state field needs a compile-time initial value";
+                return fail("HDL_CONSTANT_REQUIRED", at, detail);
+            }
+        }
+        Ok(())
+    }
+
+    /// `critical-write |s| -> { ... }` or `critical-read |s| -> s.total`, and
+    /// the closing parenthesis.
+    fn handler(&mut self, h: &'a ActorHeader, messages: &'a [Message]) -> Result<Turn, Fail> {
+        let (at, name) = &h.message;
+        let Some(message) = messages.iter().find(|m| m.name == *name) else {
+            let detail = format!("undeclared message class {name}");
+            return fail("HDL_UNBOUND", *at, detail);
+        };
+        if message.reply != h.reply {
+            let detail = format!("{name} is answered with {}", spell(message.reply));
+            return fail("HDL_RETURN_TYPE", *at, detail);
+        }
+        let start = self.peek().at;
+        self.expect("critical")?;
+        let dash = self.peek().at;
+        self.expect("-")?;
+        let mode = self.take();
+        if !matches!(mode.value.as_str(), "read" | "write")
+            || dash != start + "critical".len()
+            || mode.at != dash + 1
+        {
+            let detail = "expected critical-read or critical-write";
+            return fail("HDL_SYNTAX", start, detail);
+        }
+        self.expect("|")?;
+        let alias = self.ident()?;
+        if alias == h.mail {
+            return fail("HDL_DUPLICATE", start, format!("duplicate name {alias}"));
+        }
+        self.expect("|")?;
+        self.expect("->")?;
+        let current = |s: &StateField| {
+            let input = Expr::Input {
+                name: format!("state_{}", s.name),
+                ty: s.initial.ty(),
+            };
+            (s.name.clone(), input)
+        };
+        self.actor = Some(Scope {
+            mail: &h.mail,
+            message,
+            alias,
+            writable: mode.value == "write",
+            state: h.state.iter().map(current).collect(),
+            writes: 0,
+        });
+        let turn = if self.eat("{") {
+            let turn = self.block(0)?;
+            self.expect("}")?;
+            turn
+        } else {
+            let reply = self.expression(0)?;
+            self.done(reply)
+        };
+        self.expect(")")?;
+        if turn.ty() != h.reply {
+            let detail = format!("receive returns {}", spell(h.reply));
+            return fail("HDL_RETURN_TYPE", start, detail);
+        }
+        Ok(turn)
+    }
+
+    fn done(&self, reply: Expr) -> Turn {
+        let state = self.actor.iter().flat_map(|a| &a.state);
+        Turn::Done {
+            reply,
+            state: state.map(|(_, e)| e.clone()).collect(),
+        }
+    }
+
+    /// `s.total = e;`, if that is what comes next: the variable holding the
+    /// new value.
+    fn assignment(&mut self, d: usize) -> Result<Option<(String, Expr)>, Fail> {
+        let is_assignment = self.actor.as_ref().is_some_and(|a| self.is(&a.alias))
+            && self.next_is(".")
+            && self.ts.get(self.i + 3).is_some_and(|t| t.value == "=");
+        if !is_assignment {
+            return Ok(None);
+        }
+        self.take();
+        self.take();
+        let field = self.take();
+        self.take();
+        let value = self.expression(d + 1)?;
+        self.end_statement()?;
+        self.count_node(field.at)?;
+        let (k, ty) = self.field(field)?;
+        self.require(&value, ty, field.at)?;
+        let scope = self.actor.as_mut().expect("inside handle_state");
+        if !scope.writable {
+            let detail = "state is read-only inside critical-read";
+            return fail("HDL_STATE_READONLY", field.at, detail);
+        }
+        scope.writes += 1;
+        // Not a source name, so it cannot clash with one.
+        let name = format!("{}.{}", field.value, scope.writes);
+        scope.state[k].1 = Expr::Local {
+            name: name.clone(),
+            ty,
+        };
+        Ok(Some((name, value)))
+    }
+
+    /// Position and type of a state field.
+    fn field(&self, t: &Token) -> Result<(usize, Ty), Fail> {
+        let scope = self.actor.as_ref().expect("inside handle_state");
+        match scope.state.iter().position(|(n, _)| *n == t.value) {
+            Some(k) => Ok((k, scope.state[k].1.ty())),
+            None => fail("HDL_UNBOUND", t.at, format!("no state field {}", t.value)),
+        }
+    }
+
+    /// `s.total` or `mail.value.amount`, after the first name.
+    fn member(&mut self, name: &str) -> Result<Option<Expr>, Fail> {
+        let Some(scope) = &self.actor else {
+            return Ok(None);
+        };
+        let (mail, message) = (scope.mail, scope.message);
+        if name == scope.alias {
+            self.expect(".")?;
+            let t = self.take();
+            let (k, _) = self.field(t)?;
+            let scope = self.actor.as_ref().expect("inside handle_state");
+            return Ok(Some(scope.state[k].1.clone()));
+        }
+        if name != mail {
+            return Ok(None);
+        }
+        for word in [".", "value", "."] {
+            self.expect(word)?;
+        }
+        let t = self.take();
+        match message.fields.iter().find(|f| f.name == t.value) {
+            Some(f) => Ok(Some(Expr::Input {
+                name: format!("mail_{}", f.name),
+                ty: f.ty,
+            })),
+            None => fail("HDL_UNBOUND", t.at, format!("no message field {}", t.value)),
+        }
+    }
+
     /// Statements that return on every path: early returns inside
-    /// conditionals, then a final return. Desugars to one expression.
-    fn block(&mut self, d: usize) -> Result<Expr, Fail> {
+    /// conditionals, then a final return.
+    fn block(&mut self, d: usize) -> Result<Turn, Fail> {
         let t = self.peek();
         if d >= MAX_EXPR_DEPTH {
             return fail("HDL_DEPTH", t.at, "statement nesting limit");
         }
         if self.is_declaration() {
             let bound = self.declaration(d)?;
-            self.expect(";")?;
+            self.end_statement()?;
             let body = self.block(d + 1)?;
             return Ok(bind(bound, body));
+        }
+        if let Some(bound) = self.assignment(d)? {
+            let body = self.block(d + 1)?;
+            return Ok(bind(Some(bound), body));
         }
         let prefixed = self.eat("do");
         if !prefixed && !self.is_conditional() {
@@ -302,8 +784,8 @@ impl<'a> Parser<'a> {
                 self.expect("return")?;
             }
             let e = self.expression(d)?;
-            self.expect(";")?;
-            return Ok(e);
+            self.end_statement()?;
+            return Ok(self.done(e));
         }
         // `do if c then .. fi`, `if c do .. fi` or `if c { .. } else { .. }`.
         let mut arms = Vec::new();
@@ -354,14 +836,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a block or arm whose variables end with it.
-    fn scoped(
+    /// Assignments in one arm do not affect what follows another.
+    fn scoped<T>(
         &mut self,
         d: usize,
-        parse: fn(&mut Self, usize) -> Result<Expr, Fail>,
-    ) -> Result<Expr, Fail> {
+        parse: fn(&mut Self, usize) -> Result<T, Fail>,
+    ) -> Result<T, Fail> {
         let outer = self.locals.len();
+        let state = self.actor.as_ref().map(|a| a.state.clone());
         let e = parse(self, d);
         self.locals.truncate(outer);
+        if let (Some(a), Some(state)) = (&mut self.actor, state) {
+            a.state = state;
+        }
         e
     }
 
@@ -398,7 +885,8 @@ impl<'a> Parser<'a> {
         }
         let taken = self.params.iter().any(|p| p.name == name)
             || self.locals.iter().any(|(n, _)| *n == name)
-            || self.signatures.iter().any(|f| f.name == name);
+            || self.signatures.iter().any(|f| f.name == name)
+            || self.actor.iter().any(|a| name == a.mail || name == a.alias);
         if taken {
             let detail = format!("{} is already declared; shadowing is not allowed", name);
             return fail("HDL_DUPLICATE", at, detail);
@@ -451,17 +939,15 @@ impl<'a> Parser<'a> {
     }
 
     /// Fold `(position, condition, value)` arms into nested conditionals.
-    fn choose(&mut self, arms: Vec<(usize, Expr, Expr)>, last: Expr) -> Result<Expr, Fail> {
+    fn choose<T: Branch>(&mut self, arms: Vec<(usize, Expr, T)>, last: T) -> Result<T, Fail> {
         let mut no = last;
         for (at, cond, yes) in arms.into_iter().rev() {
             self.require(&cond, Ty::Bool, at)?;
-            self.require(&yes, no.ty(), at)?;
+            if yes.ty() != no.ty() {
+                return fail("HDL_MISMATCH", at, "both arms need the same type");
+            }
             self.count_node(at)?;
-            no = Expr::If {
-                cond: Box::new(cond),
-                yes: Box::new(yes),
-                no: Box::new(no),
-            };
+            no = T::choose(cond, yes, no);
         }
         Ok(no)
     }
@@ -693,6 +1179,9 @@ impl<'a> Parser<'a> {
             let detail = format!("expected expression, got {}", t.value);
             return fail("HDL_SYNTAX", t.at, detail);
         }
+        if let Some(e) = self.member(&t.value)? {
+            return Ok(e);
+        }
         if self.is(".") {
             return fail(
                 "HDL_CALL_UNSUPPORTED",
@@ -817,13 +1306,9 @@ fn is_head(v: &str) -> bool {
     matches!(v, "if" | "ifnot" | "unless")
 }
 
-fn bind(variable: Option<(String, Expr)>, body: Expr) -> Expr {
+fn bind<T: Branch>(variable: Option<(String, Expr)>, body: T) -> T {
     match variable {
         None => body,
-        Some((name, value)) => Expr::Let {
-            name,
-            value: Box::new(value),
-            body: Box::new(body),
-        },
+        Some((name, value)) => T::bind(name, value, body),
     }
 }

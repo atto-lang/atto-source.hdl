@@ -1,8 +1,10 @@
-//! CIRCT back end for the `int` profile: one `hw.module` per function, with
+//! CIRCT back end for the `int` profile: one `hw.module` per function and two
+//! per actor, with
 //! the same port names as the SystemVerilog back end. CIRCT integers have no
 //! sign, so signedness is explicit in the operations.
 
-use crate::int_hir::{ArithOp, CmpOp, Expr, Function, Library, LogicOp, Ty, Value};
+use super::int_sv::count_width;
+use crate::int_hir::{Actor, ArithOp, CmpOp, Expr, Function, Library, LogicOp, Turn, Ty, Value};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -13,6 +15,10 @@ pub fn emit(library: &Library) -> String {
     );
     for f in library.functions() {
         module(f, &mut out);
+    }
+    for a in library.actors() {
+        turn_module(a, &mut out);
+        actor(a, &mut out);
     }
     out
 }
@@ -36,11 +42,7 @@ fn module(f: &Function, out: &mut String) {
         ports.push("out out_fault : i1".into());
     }
     let _ = writeln!(out, "hw.module @ores_{}({}) {{", f.name, ports.join(", "));
-    let mut body = Body {
-        out,
-        next: 0,
-        locals: HashMap::new(),
-    };
+    let mut body = Body::new(out);
     let (value, fault) = body.value(&f.body);
     let ty = spell(ty);
     match fault {
@@ -59,6 +61,167 @@ fn module(f: &Function, out: &mut String) {
     out.push_str("}\n");
 }
 
+fn zero(ty: Ty) -> Value {
+    match ty {
+        Ty::Int => Value::Int(0),
+        Ty::Bool => Value::Bool(false),
+    }
+}
+
+/// One turn as combinational logic. The new state is meaningless on a fault.
+fn turn_module(a: &Actor, out: &mut String) {
+    let inputs = a.turn_inputs();
+    let inputs = inputs.iter();
+    let mut ports: Vec<String> = inputs
+        .map(|p| format!("in %in_{} : {}", p.name, spell(p.ty)))
+        .collect();
+    ports.push(format!("out out_result : {}", spell(a.turn.ty())));
+    for s in &a.state {
+        ports.push(format!(
+            "out out_state_{} : {}",
+            s.name,
+            spell(s.initial.ty())
+        ));
+    }
+    ports.push("out out_fault : i1".into());
+    let _ = writeln!(
+        out,
+        "hw.module @ores_{}_turn({}) {{",
+        a.name,
+        ports.join(", ")
+    );
+    let mut b = Body::new(out);
+    let (mut values, fault) = b.turn(&a.turn);
+    let fault = fault.unwrap_or_else(|| b.constant(Value::Bool(false)));
+    let (reply, ty) = values[0].clone();
+    let none = b.constant(zero(ty));
+    values[0].0 = b.op(format!("comb.mux {fault}, {none}, {reply} : {}", spell(ty)));
+    values.push((fault, Ty::Bool));
+    let names: Vec<&str> = values.iter().map(|(v, _)| v.as_str()).collect();
+    let types: Vec<&str> = values.iter().map(|(_, ty)| spell(*ty)).collect();
+    let (names, types) = (names.join(", "), types.join(", "));
+    let _ = writeln!(out, "  hw.output {names} : {types}\n}}");
+}
+
+/// The same registers as the SystemVerilog back end, which explains them.
+/// Registers are used before they are defined, as `hw.module` allows.
+fn actor(a: &Actor, out: &mut String) {
+    let reply = a.turn.ty();
+    let mut ports = vec![
+        "in %clk : !seq.clock".to_string(),
+        "in %rst : i1".into(),
+        "in %in_valid : i1".into(),
+    ];
+    for f in &a.message {
+        ports.push(format!("in %in_{} : {}", f.name, spell(f.ty)));
+    }
+    ports.extend([
+        "out in_ready : i1".into(),
+        "out out_valid : i1".into(),
+        "out out_error : i1".into(),
+        format!("out out_reply : {}", spell(reply)),
+        "in %out_ready : i1".into(),
+        "out fault : i1".into(),
+        "in %restart : i1".into(),
+    ]);
+    let _ = writeln!(out, "hw.module @ores_{}({}) {{", a.name, ports.join(", "));
+    let mut b = Body::new(out);
+    let count = format!("i{}", count_width(a.capacity));
+    let live = b.not("%rst");
+    let none = b.op(format!("hw.constant 0 : {count}"));
+    let one = b.op(format!("hw.constant 1 : {count}"));
+    let full = b.op(format!("hw.constant {} : {count}", a.capacity));
+    let room = b.op(format!("comb.icmp ne %count, {full} : {count}"));
+    let in_ready = b.and(&live, &room);
+    let out_valid = b.and(&live, "%reply_full");
+    let fault = b.and(&live, "%faulted");
+    // A turn needs a message, a working actor and somewhere to put the reply.
+    let queued = b.op(format!("comb.icmp ne %count, {none} : {count}"));
+    let working = b.not("%faulted");
+    let empty = b.not("%reply_full");
+    let slot = b.op(format!("comb.or {empty}, %out_ready : i1"));
+    let able = b.and(&queued, &working);
+    let run = b.and(&able, &slot);
+    let push = b.and("%in_valid", &in_ready);
+    let fewer = b.op(format!("comb.sub %count, {one} : {count}"));
+    let left = b.op(format!("comb.mux {run}, {fewer}, %count : {count}"));
+    let more = b.op(format!("comb.add {left}, {one} : {count}"));
+    let next = b.op(format!("comb.mux {push}, {more}, {left} : {count}"));
+    b.register("count", &next, &none, &count);
+    for k in 0..a.capacity {
+        if a.message.is_empty() {
+            break;
+        }
+        let index = b.op(format!("hw.constant {k} : {count}"));
+        let last = b.op(format!("comb.icmp eq {left}, {index} : {count}"));
+        let store = b.and(&push, &last);
+        for f in &a.message {
+            let ty = spell(f.ty);
+            let mut next = format!("%mail_{k}_{}", f.name);
+            if k + 1 < a.capacity {
+                let behind = format!("%mail_{}_{}", k + 1, f.name);
+                next = b.op(format!("comb.mux {run}, {behind}, {next} : {ty}"));
+            }
+            next = b.op(format!("comb.mux {store}, %in_{}, {next} : {ty}", f.name));
+            let initial = b.constant(zero(f.ty));
+            b.register(&format!("mail_{k}_{}", f.name), &next, &initial, ty);
+        }
+    }
+    let mut operands = Vec::new();
+    for f in &a.message {
+        let (f, ty) = (&f.name, spell(f.ty));
+        operands.push(format!("in_mail_{f}: %mail_0_{f}: {ty}"));
+    }
+    let mut names = vec!["%result".to_string()];
+    let mut results = vec![format!("out_result: {}", spell(reply))];
+    for s in &a.state {
+        let (s, ty) = (&s.name, spell(s.initial.ty()));
+        operands.push(format!("in_state_{s}: %state_{s}: {ty}"));
+        names.push(format!("%next_{s}"));
+        results.push(format!("out_state_{s}: {ty}"));
+    }
+    names.push("%failed".into());
+    results.push("out_fault: i1".into());
+    let _ = writeln!(
+        b.out,
+        "  {} = hw.instance \"turn\" @ores_{}_turn({}) -> ({})",
+        names.join(", "),
+        a.name,
+        operands.join(", "),
+        results.join(", "),
+    );
+    let succeeded = b.not("%failed");
+    let commit = b.and(&run, &succeeded);
+    for s in &a.state {
+        let ty = spell(s.initial.ty());
+        let (next, old) = (format!("%next_{}", s.name), format!("%state_{}", s.name));
+        let next = b.op(format!("comb.mux {commit}, {next}, {old} : {ty}"));
+        let initial = b.constant(s.initial);
+        b.register(&format!("state_{}", s.name), &next, &initial, ty);
+    }
+    let no = b.constant(Value::Bool(false));
+    let yes = b.constant(Value::Bool(true));
+    let nothing = b.constant(zero(reply));
+    for (name, staged, clear, ty) in [
+        ("reply_full", &yes, &no, "i1"),
+        ("reply_error", &"%failed".to_string(), &no, "i1"),
+        ("reply", &"%result".to_string(), &nothing, spell(reply)),
+    ] {
+        let kept = b.op(format!("comb.mux %out_ready, {clear}, %{name} : {ty}"));
+        let next = b.op(format!("comb.mux {run}, {staged}, {kept} : {ty}"));
+        b.register(name, &next, clear, ty);
+    }
+    let waiting = b.not("%restart");
+    let still = b.and("%faulted", &waiting);
+    let next = b.op(format!("comb.mux {run}, %failed, {still} : i1"));
+    b.register("faulted", &next, &no, "i1");
+    let _ = writeln!(
+        out,
+        "  hw.output {in_ready}, {out_valid}, %reply_error, %reply, {fault} : i1, i1, i1, {}, i1\n}}",
+        spell(reply)
+    );
+}
+
 struct Body<'a> {
     out: &'a mut String,
     next: usize,
@@ -66,7 +229,75 @@ struct Body<'a> {
     locals: HashMap<String, String>,
 }
 
-impl Body<'_> {
+impl<'a> Body<'a> {
+    fn new(out: &'a mut String) -> Self {
+        Body {
+            out,
+            next: 0,
+            locals: HashMap::new(),
+        }
+    }
+
+    /// Returns the reply, then each new state field, and the fault condition.
+    fn turn(&mut self, t: &Turn) -> (Vec<(String, Ty)>, Option<String>) {
+        match t {
+            Turn::Let { name, value, body } => {
+                let (v, fault) = self.value(value);
+                self.locals.insert(name.clone(), v);
+                let (values, f) = self.turn(body);
+                (values, self.either(fault, f))
+            }
+            Turn::If { cond, yes, no } => {
+                let (c, fault) = self.value(cond);
+                let (yes, fy) = self.turn(yes);
+                let (no, fnn) = self.turn(no);
+                let pairs = yes.into_iter().zip(no);
+                let values = pairs
+                    .map(|((y, ty), (n, _))| {
+                        (
+                            self.op(format!("comb.mux {c}, {y}, {n} : {}", spell(ty))),
+                            ty,
+                        )
+                    })
+                    .collect();
+                let arm = self.select_fault(&c, fy, fnn);
+                (values, self.either(fault, arm))
+            }
+            Turn::Done { reply, state } => {
+                let (v, mut fault) = self.value(reply);
+                let mut values = vec![(v, reply.ty())];
+                for e in state {
+                    let (v, f) = self.value(e);
+                    values.push((v, e.ty()));
+                    fault = self.either(fault, f);
+                }
+                (values, fault)
+            }
+        }
+    }
+
+    /// Only the selected arm can fault.
+    fn select_fault(&mut self, c: &str, yes: Option<String>, no: Option<String>) -> Option<String> {
+        if yes.is_none() && no.is_none() {
+            return None;
+        }
+        let yes = yes.unwrap_or_else(|| self.constant(Value::Bool(false)));
+        let no = no.unwrap_or_else(|| self.constant(Value::Bool(false)));
+        Some(self.op(format!("comb.mux {c}, {yes}, {no} : i1")))
+    }
+
+    fn and(&mut self, a: &str, b: &str) -> String {
+        self.op(format!("comb.and {a}, {b} : i1"))
+    }
+
+    /// A register clocked by `%clk` that `%rst` sets to `initial`.
+    fn register(&mut self, name: &str, next: &str, initial: &str, ty: &str) {
+        let _ = writeln!(
+            self.out,
+            "  %{name} = seq.compreg {next}, %clk reset %rst, {initial} : {ty}"
+        );
+    }
+
     /// Emit one operation and return its new SSA value.
     fn op(&mut self, text: String) -> String {
         let name = format!("%{}", self.next);
@@ -171,12 +402,7 @@ impl Body<'_> {
                 let (n, fnn) = self.value(no);
                 let ty = spell(yes.ty());
                 let v = self.op(format!("comb.mux {}, {}, {} : {}", c, y, n, ty));
-                // Only the selected arm can fault.
-                let arm = (fy.is_some() || fnn.is_some()).then(|| {
-                    let fy = fy.unwrap_or_else(|| self.constant(Value::Bool(false)));
-                    let fnn = fnn.unwrap_or_else(|| self.constant(Value::Bool(false)));
-                    self.op(format!("comb.mux {}, {}, {} : i1", c, fy, fnn))
-                });
+                let arm = self.select_fault(&c, fy, fnn);
                 (v, self.either(fc, arm))
             }
             Expr::Call {

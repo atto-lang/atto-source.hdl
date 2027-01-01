@@ -1,6 +1,6 @@
 //! `atto-hdl [--profile=int] [--emit=sv|--emit=mlir] INPUT.atto [OUTPUT]`
 //!
-//! `--profile=int` selects files of functions over `int` and `bool`.
+//! `--profile=int` selects files of functions and serial actors over `int` and `bool`.
 //! Writes the artifact to OUTPUT (which must not exist yet) or to stdout.
 //! Exit codes: 0 success, 1 compile or I/O failure, 2 usage.
 
