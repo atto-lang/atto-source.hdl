@@ -2,11 +2,12 @@
 //! actor and one per pipeline, with the same port names as the SystemVerilog back end. CIRCT integers have no
 //! sign, so signedness is explicit in the operations.
 
-use super::int_sv::{count_width, emitted, slot, stages, SlotField};
+use super::int_sv::{count_width, emitted, slot, stages, step_width, SlotField};
 use crate::int_hir::{
     Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
     Value,
 };
+use crate::steps::{Op, Steps};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -15,11 +16,14 @@ pub fn emit(library: &Library) -> String {
         "// Generated from EXPERIMENTAL AttoLang hardware subset (int profile, CIRCT hw/comb dialects)\n\
          // Checked arithmetic: on overflow out_fault is 1 and out_result is 0\n",
     );
-    for f in library.functions() {
+    for f in library.functions().iter().filter(|f| !f.needs_cycles()) {
         module(f, &mut out);
     }
     for a in library.actors() {
-        turn_module(a, &mut out);
+        match &a.steps {
+            None => turn_module(a, &mut out),
+            Some(steps) => steps_module(a, steps, &mut out),
+        }
         actor(a, &mut out);
     }
     for p in library.pipelines() {
@@ -119,6 +123,113 @@ fn turn_module(a: &Actor, out: &mut String) {
     let _ = writeln!(out, "  hw.output {names} : {types}\n}}");
 }
 
+/// The same steps as the SystemVerilog back end, which explains them.
+fn steps_module(a: &Actor, steps: &Steps, out: &mut String) {
+    let mut ports = vec!["in %clk : !seq.clock".to_string()];
+    for p in a.turn_inputs() {
+        ports.push(format!("in %in_{} : {}", p.name, spell(p.ty)));
+    }
+    for p in a.turn_outputs() {
+        ports.push(format!("out out_{} : {}", p.name, spell(p.ty)));
+    }
+    let _ = writeln!(
+        out,
+        "hw.module @ores_{}_turn({}) {{",
+        a.name,
+        ports.join(", ")
+    );
+    let mut b = Body::new(out);
+    let nodes = &steps.nodes;
+    let kept = steps.kept();
+    // The name of each value in the step that computes it.
+    let mut names: Vec<String> = Vec::new();
+    let read = |names: &[String], id: usize, step: u32| match steps.is_earlier(id, step) {
+        true => format!("%r_{id}"),
+        false => names[id].clone(),
+    };
+    for (id, n) in nodes.iter().enumerate() {
+        let get = |id: &usize| read(&names, *id, n.step);
+        let width = n.width;
+        let of_width = |id: &usize| nodes[*id].width;
+        let name = match &n.op {
+            Op::Input(name) => format!("%in_{name}"),
+            // Written as a signed number, which every width accepts.
+            Op::Const(v) if width == 1 => b.constant(Value::Bool(*v == 1)),
+            Op::Const(v) => {
+                let v = i128::from(*v);
+                let v = if v >> (width - 1) == 1 {
+                    v - (1 << width)
+                } else {
+                    v
+                };
+                b.op(format!("hw.constant {v} : i{width}"))
+            }
+            Op::Add(x, y) => b.op(format!("comb.add {}, {} : i{width}", get(x), get(y))),
+            Op::Sub(x, y) => b.op(format!("comb.sub {}, {} : i{width}", get(x), get(y))),
+            Op::Mul { signed, a, b: c } => {
+                let ty = IntTy {
+                    signed: *signed,
+                    bits: of_width(a),
+                };
+                let extra = width - ty.bits;
+                let (x, y) = (b.extend(&get(a), ty, extra), b.extend(&get(c), ty, extra));
+                b.op(format!("comb.mul {x}, {y} : i{width}"))
+            }
+            Op::Extract { of, low } => b.op(format!(
+                "comb.extract {} from {low} : (i{}) -> i{width}",
+                get(of),
+                of_width(of)
+            )),
+            Op::Concat { high, low } => b.op(format!(
+                "comb.concat {}, {} : i{}, i{}",
+                get(high),
+                get(low),
+                of_width(high),
+                of_width(low)
+            )),
+            Op::Extend { signed, of } => {
+                let ty = IntTy {
+                    signed: *signed,
+                    bits: of_width(of),
+                };
+                b.extend(&get(of), ty, width - ty.bits)
+            }
+            Op::Less { signed, a, b: c } => {
+                let sign = if *signed { "s" } else { "u" };
+                let (x, y) = (get(a), get(c));
+                b.op(format!("comb.icmp {sign}lt {x}, {y} : i{}", of_width(a)))
+            }
+            Op::Eq(x, y) => b.op(format!(
+                "comb.icmp eq {}, {} : i{}",
+                get(x),
+                get(y),
+                of_width(x)
+            )),
+            Op::And(x, y) => b.and(&get(x), &get(y)),
+            Op::Or(x, y) => b.op(format!("comb.or {}, {} : i1", get(x), get(y))),
+            Op::Xor(x, y) => b.op(format!("comb.xor {}, {} : i1", get(x), get(y))),
+            Op::Not(x) => b.not(&get(x)),
+            Op::Mux { cond, yes, no } => b.op(format!(
+                "comb.mux {}, {}, {} : i{width}",
+                get(cond),
+                get(yes),
+                get(no)
+            )),
+        };
+        if kept[id] {
+            let _ = writeln!(b.out, "  %r_{id} = seq.compreg {name}, %clk : i{width}");
+        }
+        names.push(name);
+    }
+    let last = steps.last();
+    let outputs = steps.outputs.iter();
+    let (shown, types): (Vec<String>, Vec<String>) = outputs
+        .map(|&(_, id)| (read(&names, id, last), format!("i{}", nodes[id].width)))
+        .unzip();
+    let (shown, types) = (shown.join(", "), types.join(", "));
+    let _ = writeln!(out, "  hw.output {shown} : {types}\n}}");
+}
+
 /// The same registers as the SystemVerilog back end, which explains them.
 /// Registers are used before they are defined, as `hw.module` allows.
 fn actor(a: &Actor, out: &mut String) {
@@ -157,7 +268,24 @@ fn actor(a: &Actor, out: &mut String) {
     let empty = b.not(&format!("%{full}"));
     let free = b.op(format!("comb.or {empty}, %out_ready : i1"));
     let able = b.and(&queued, &working);
-    let run = b.and(&able, &free);
+    let ready = b.and(&able, &free);
+    let mut run = ready.clone();
+    if a.cycles > 1 {
+        let ty = format!("i{}", step_width(a.cycles));
+        // As signed numbers, which every width accepts.
+        let constant = |n: u32| {
+            let top = 1u32 << (step_width(a.cycles) - 1);
+            let v = i64::from(n) - if n >= top { 2 * i64::from(top) } else { 0 };
+            format!("hw.constant {v} : {ty}")
+        };
+        let (zero, one) = (b.op(constant(0)), b.op(constant(1)));
+        let last = b.op(constant(a.cycles - 1));
+        run = b.op(format!("comb.icmp eq %step, {last} : {ty}"));
+        let more = b.op(format!("comb.add %step, {one} : {ty}"));
+        let next = b.op(format!("comb.mux {ready}, {more}, %step : {ty}"));
+        let next = b.op(format!("comb.mux {run}, {zero}, {next} : {ty}"));
+        b.register("step", &next, &zero, &ty);
+    }
     let push = b.and("%in_valid", &in_ready);
     let fewer = b.op(format!("comb.sub %count, {one} : {count}"));
     let left = b.op(format!("comb.mux {run}, {fewer}, %count : {count}"));
@@ -184,6 +312,9 @@ fn actor(a: &Actor, out: &mut String) {
         }
     }
     let mut operands = Vec::new();
+    if a.cycles > 1 {
+        operands.push("clk: %clk: !seq.clock".to_string());
+    }
     for f in &a.message {
         let (f, ty) = (&f.name, spell(f.ty));
         operands.push(format!("in_mail_{f}: %mail_0_{f}: {ty}"));

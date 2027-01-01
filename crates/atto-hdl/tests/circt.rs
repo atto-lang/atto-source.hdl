@@ -552,6 +552,108 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
     println!("SIZED_INTEGER_PASS: {proofs} proofs; {refuted} mutants refuted");
 }
 
+/// An actor whose turn fails on the largest value. CAP and CYCLES vary.
+const CELL: &str = "
+    define class Put implements UnaryRequest<int> as
+      val int value_in;
+      val bool keep;
+    end
+    #[mailbox_capacity(CAP), turn_cycles(CYCLES)]
+    define serial actor Cell as
+      state { let int held: 7; }
+      receive(ActorMail<Put> mail): void ::
+        mail.respond_with(self.handle_state(critical-write |s| -> {
+          val old = s.held;
+          if mail.value.keep { return old; }
+          s.held = mail.value.value_in;
+          val int checked = s.held + 1;
+          return old;
+        })).or_throw();
+      end
+    end";
+/// What the proposal says that actor does, and a check that a design agrees.
+const CELL_GOLD: &str = "
+    module gold(input clk, input rst, input in_valid, input [63:0] in_value_in,
+                input in_keep, output in_ready, output out_valid, output out_error,
+                output [63:0] out_reply, input out_ready, output fault, input restart);
+      reg [64:0] log [0:15];
+      reg [3:0] accepted, turns;
+      // Cycles that the current turn has used.
+      reg [3:0] age;
+      reg [63:0] held, reply;
+      reg waiting, error, stopped;
+      wire [3:0] queued = accepted - turns;
+      wire [64:0] mail = log[turns];
+      wire busy = age != 0 | (queued != 0 & ~stopped & (~waiting | out_ready));
+      wire turn = busy & age == CYCLES - 1;
+      wire fails = ~mail[64] & mail[63:0] == {1'b0, {63{1'b1}}};
+      assign in_ready = ~rst & queued < CAP;
+      assign out_valid = ~rst & waiting;
+      assign out_error = error;
+      assign out_reply = reply;
+      assign fault = ~rst & stopped;
+      always @(posedge clk) begin
+        if (in_valid & in_ready) begin
+          log[accepted] <= {in_keep, in_value_in};
+          accepted <= accepted + 4'd1;
+        end
+        if (out_ready) begin waiting <= 0; error <= 0; reply <= 0; end
+        if (restart) stopped <= 0;
+        age <= turn ? 4'd0 : age + busy;
+        if (turn) begin
+          turns <= turns + 4'd1;
+          waiting <= 1;
+          error <= fails;
+          reply <= fails ? 64'd0 : held;
+          if (fails) stopped <= 1;
+          else if (~mail[64]) held <= mail[63:0];
+        end
+        if (rst) begin
+          accepted <= 0; turns <= 0; age <= 0; held <= 7;
+          reply <= 0; waiting <= 0; error <= 0; stopped <= 0;
+        end
+      end
+    endmodule
+    // Starts with a reset; more resets may follow at any time.
+    module check(input clk, input again, input in_valid, input [63:0] in_value_in,
+                 input in_keep, input out_ready, input restart);
+      reg started = 0;
+      always @(posedge clk) started <= 1;
+      wire rst = again | ~started;
+      wire [67:0] a, b;
+      gold g(clk, rst, in_valid, in_value_in, in_keep,
+             a[0], a[1], a[2], a[66:3], out_ready, a[67], restart);
+      ores_Cell d(.clk(clk), .rst(rst), .in_valid(in_valid), .in_value_in(in_value_in),
+                  .in_keep(in_keep), .in_ready(b[0]), .out_valid(b[1]), .out_error(b[2]),
+                  .out_reply(b[66:3]), .out_ready(out_ready), .fault(b[67]),
+                  .restart(restart));
+      always @* if (started) assert(a == b);
+    endmodule";
+
+/// [`CELL`] and [`CELL_GOLD`] over `u8`, whose largest value is all ones.
+fn cell_over_u8(capacity: usize, cycles: u32) -> (String, String) {
+    let mut gold = CELL_GOLD.to_string();
+    for (from, to) in [
+        ("{1'b0, {63{1'b1}}}", "8'hff"),
+        ("[63:0]", "[7:0]"),
+        ("[64:0]", "[8:0]"),
+        ("mail[64]", "mail[8]"),
+        ("64'd0", "8'd0"),
+        ("[67:0]", "[11:0]"),
+        ("[66:3]", "[10:3]"),
+        ("[67]", "[11]"),
+    ] {
+        assert!(gold.contains(from), "{from}");
+        gold = gold.replace(from, to);
+    }
+    let fill = |text: &str| {
+        let text = text.replace("CAP", &capacity.to_string());
+        text.replace("CYCLES", &cycles.to_string())
+    };
+    let source = CELL.replace("int ", "u8 ").replace("<int>", "<u8>");
+    (fill(&source), fill(&gold))
+}
+
 /// Actors behave as specified on every input sequence of `STEPS` cycles.
 ///
 /// The reference never reuses a mailbox slot: it logs every accepted message
@@ -561,77 +663,6 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
 #[ignore = "needs circt-opt and yosys"]
 fn clocked_actors_match_the_specified_protocol() {
     const STEPS: usize = 9;
-    const SOURCE: &str = "
-        define class Put implements UnaryRequest<int> as
-          val int value_in;
-          val bool keep;
-        end
-        #[mailbox_capacity(CAP)]
-        define serial actor Cell as
-          state { let int held: 7; }
-          receive(ActorMail<Put> mail): void ::
-            mail.respond_with(self.handle_state(critical-write |s| -> {
-              val old = s.held;
-              if mail.value.keep { return old; }
-              s.held = mail.value.value_in;
-              val int checked = s.held + 1;
-              return old;
-            })).or_throw();
-          end
-        end";
-    const GOLD: &str = "
-        module gold(input clk, input rst, input in_valid, input [63:0] in_value_in,
-                    input in_keep, output in_ready, output out_valid, output out_error,
-                    output [63:0] out_reply, input out_ready, output fault, input restart);
-          reg [64:0] log [0:15];
-          reg [3:0] accepted, turns;
-          reg [63:0] held, reply;
-          reg waiting, error, stopped;
-          wire [3:0] queued = accepted - turns;
-          wire [64:0] mail = log[turns];
-          wire turn = queued != 0 & ~stopped & (~waiting | out_ready);
-          wire fails = ~mail[64] & mail[63:0] == {1'b0, {63{1'b1}}};
-          assign in_ready = ~rst & queued < CAP;
-          assign out_valid = ~rst & waiting;
-          assign out_error = error;
-          assign out_reply = reply;
-          assign fault = ~rst & stopped;
-          always @(posedge clk) begin
-            if (in_valid & in_ready) begin
-              log[accepted] <= {in_keep, in_value_in};
-              accepted <= accepted + 4'd1;
-            end
-            if (out_ready) begin waiting <= 0; error <= 0; reply <= 0; end
-            if (restart) stopped <= 0;
-            if (turn) begin
-              turns <= turns + 4'd1;
-              waiting <= 1;
-              error <= fails;
-              reply <= fails ? 64'd0 : held;
-              if (fails) stopped <= 1;
-              else if (~mail[64]) held <= mail[63:0];
-            end
-            if (rst) begin
-              accepted <= 0; turns <= 0; held <= 7;
-              reply <= 0; waiting <= 0; error <= 0; stopped <= 0;
-            end
-          end
-        endmodule
-        // Starts with a reset; more resets may follow at any time.
-        module check(input clk, input again, input in_valid, input [63:0] in_value_in,
-                     input in_keep, input out_ready, input restart);
-          reg started = 0;
-          always @(posedge clk) started <= 1;
-          wire rst = again | ~started;
-          wire [67:0] a, b;
-          gold g(clk, rst, in_valid, in_value_in, in_keep,
-                 a[0], a[1], a[2], a[66:3], out_ready, a[67], restart);
-          ores_Cell d(.clk(clk), .rst(rst), .in_valid(in_valid), .in_value_in(in_value_in),
-                      .in_keep(in_keep), .in_ready(b[0]), .out_valid(b[1]), .out_error(b[2]),
-                      .out_reply(b[66:3]), .out_ready(out_ready), .fault(b[67]),
-                      .restart(restart));
-          always @* if (started) assert(a == b);
-        endmodule";
     // What each deliberately wrong design does.
     const MUTANTS: &[(&str, &str, &str)] = &[
         ("commits a failed turn", "if (run && !failed)", "if (run)"),
@@ -662,44 +693,33 @@ fn clocked_actors_match_the_specified_protocol() {
     ];
     let dir = TempDir::new("clocked-actors");
     let check = |gold: &str, design: &str, capacity: usize, expect_equal: bool| {
-        let gold = gold.replace("CAP", &capacity.to_string());
+        let gold = gold
+            .replace("CAP", &capacity.to_string())
+            .replace("CYCLES", "1");
         let what = format!("capacity {capacity}");
         check_sequences(&gold, design, STEPS, expect_equal, &what, &dir.0);
     };
     let mut proofs = 0;
     for capacity in 1..=3 {
-        let source = SOURCE.replace("CAP", &capacity.to_string());
+        let source = CELL
+            .replace("CAP", &capacity.to_string())
+            .replace("CYCLES", "1");
         let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
         let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
         for design in [&ours, &circt] {
-            check(GOLD, design, capacity, true);
+            check(CELL_GOLD, design, capacity, true);
             proofs += 1;
         }
         if capacity == 2 {
             for (what, from, to) in MUTANTS {
                 let wrong = ours.replace(from, to);
                 assert_ne!(ours, wrong, "{what}");
-                check(GOLD, &wrong, capacity, false);
+                check(CELL_GOLD, &wrong, capacity, false);
             }
         }
     }
     // The same actor over `u8`, whose largest value is all ones.
-    let mut gold = GOLD.to_string();
-    for (from, to) in [
-        ("{1'b0, {63{1'b1}}}", "8'hff"),
-        ("[63:0]", "[7:0]"),
-        ("[64:0]", "[8:0]"),
-        ("mail[64]", "mail[8]"),
-        ("64'd0", "8'd0"),
-        ("[67:0]", "[11:0]"),
-        ("[66:3]", "[10:3]"),
-        ("[67]", "[11]"),
-    ] {
-        assert!(gold.contains(from), "{from}");
-        gold = gold.replace(from, to);
-    }
-    let source = SOURCE.replace("int ", "u8 ").replace("<int>", "<u8>");
-    let source = source.replace("CAP", "2");
+    let (source, gold) = cell_over_u8(2, 1);
     let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
     let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
     for design in [&ours, &circt] {
@@ -710,6 +730,174 @@ fn clocked_actors_match_the_specified_protocol() {
         "CLOCKED_ACTOR_PASS: {proofs} proofs of {STEPS} cycles; {} mutants refuted",
         MUTANTS.len()
     );
+}
+
+/// Turns of several cycles follow section 9 of the proposal: they last exactly
+/// as long as declared, and change nothing that can be seen before they end.
+#[test]
+#[ignore = "needs circt-opt and yosys"]
+fn turns_take_the_declared_cycles() {
+    const STEPS: usize = 14;
+    // What each deliberately wrong design does, with a mailbox of 2 and 3 cycles.
+    const MUTANTS: &[(&str, &str, &str)] = &[
+        (
+            "ends a cycle early",
+            "run = step == 2'd2",
+            "run = step == 2'd1",
+        ),
+        (
+            "ends a failed turn early",
+            "run = step == 2'd2",
+            "run = step == 2'd2 || (step == 2'd1 && failed)",
+        ),
+        (
+            "waits for a free slot only at the end",
+            "wire busy = count != 2'd0 && !faulted && (!reply_full || out_ready);",
+            "wire busy = count != 2'd0 && !faulted && (step != 2'd2 || !reply_full || out_ready);",
+        ),
+        (
+            "overwrites a waiting reply",
+            "(!reply_full || out_ready)",
+            "1'b1",
+        ),
+        (
+            "starts while failed",
+            "&& !faulted && (!reply_full",
+            "&& (!reply_full",
+        ),
+        (
+            "keeps a turn on reset",
+            "step <= 0;\n            mail",
+            "mail",
+        ),
+        (
+            "begins again on restart",
+            "if (run) step",
+            "if (run || restart) step",
+        ),
+        (
+            "frees the mailbox when a turn begins",
+            "assign in_ready = !rst && count != 2'd2",
+            "assign in_ready = !rst && (count != 2'd2 || step != 2'd0)",
+        ),
+        (
+            "shows a failure early",
+            "assign fault = !rst && faulted",
+            "assign fault = !rst && (faulted || (step == 2'd2 && failed))",
+        ),
+        (
+            "commits a cycle early",
+            "if (run && !failed)",
+            "if (step == 2'd1 && !failed)",
+        ),
+        ("commits a failed turn", "if (run && !failed)", "if (run)"),
+    ];
+    let dir = TempDir::new("turn-cycles");
+    let mut proofs = 0;
+    for (capacity, cycles) in [(1, 2), (2, 3), (1, 4)] {
+        let (source, gold) = cell_over_u8(capacity, cycles);
+        let what = format!("capacity {capacity}, {cycles} cycles");
+        let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
+        let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
+        for design in [&ours, &circt] {
+            check_sequences(&gold, design, STEPS, true, &what, &dir.0);
+            proofs += 1;
+        }
+        if cycles == 3 {
+            for (what, from, to) in MUTANTS {
+                let wrong = ours.replacen(from, to, 1);
+                assert_ne!(ours, wrong, "{what}");
+                check_sequences(&gold, &wrong, STEPS, false, what, &dir.0);
+            }
+        }
+    }
+    println!(
+        "TURN_CYCLES_PASS: {proofs} proofs of {STEPS} cycles; {} mutants refuted",
+        MUTANTS.len()
+    );
+}
+
+/// The divided logic of a turn gives what the same logic in one cycle gives, for
+/// every message and state, whatever its registers hold when it begins.
+#[test]
+#[ignore = "needs circt-opt and yosys"]
+fn divided_turns_equal_undivided_ones() {
+    const SOURCE: &str = "
+        define class In implements OneWayMessage as val i8 a; val u8 b; val bool c; end
+        define class Out implements OneWayMessage as val i8 x; val bool y; end
+        fnc pick(i8 x, i8 y): i8 { if x < y { return x - 1; } return y * 3; }
+        #[mailbox_capacity(1), turn_cycles(CYCLES)]
+        define serial actor Mix receives In emits Out as
+          state { let i8 low: 0; let u8 sum: 1; }
+          receive(ActorMail<In> mail): void ::
+            val r = self.handle_state(critical-write |s| -> {
+              s.sum = s.sum * mail.value.b + 1;
+              // Nothing uses these, and they take longer than the rest.
+              val z0 = s.sum < mail.value.b;
+              val z1 = (if z0 then s.sum else mail.value.b fi) < s.sum;
+              val z2 = (if z1 then s.sum else mail.value.b fi) < s.sum;
+              val z3 = (if z2 then s.sum else mail.value.b fi) < s.sum;
+              val z4 = (if z3 then s.sum else mail.value.b fi) < s.sum;
+              val z5 = (if z4 then s.sum else mail.value.b fi) < s.sum;
+              if mail.value.c or s.sum >= 9 {
+                s.low = pick(s.low, y: mail.value.a);
+                return -s.low;
+              }
+              return s.low + mail.value.a;
+            });
+            if !mail.value.c and r != 0 { emit(Out(r - 1, y: r > mail.value.a)); }
+          end
+        end";
+    // The inputs are stored on the first edge and then stay the same.
+    const CHECK: &str = "
+        module check(input clk, input [33:0] any);
+          reg [3:0] cycle = 0;
+          reg [33:0] x;
+          always @(posedge clk) begin
+            if (cycle == 0) x <= any;
+            if (cycle != 15) cycle <= cycle + 4'd1;
+          end
+          wire [27:0] a, b;
+          gold_Mix_turn g(.in_mail_a(x[7:0]), .in_mail_b(x[15:8]), .in_mail_c(x[16]),
+            .in_state_low(x[24:17]), .in_state_sum(x[32:25]), .out_emit(a[0]), .out_mail_x(a[8:1]),
+            .out_mail_y(a[9]), .out_state_low(a[17:10]), .out_state_sum(a[25:18]), .out_fault(a[26]));
+          ores_Mix_turn d(.clk(clk),
+            .in_mail_a(x[7:0]), .in_mail_b(x[15:8]), .in_mail_c(x[16]),
+            .in_state_low(x[24:17]), .in_state_sum(x[32:25]), .out_emit(b[0]), .out_mail_x(b[8:1]),
+            .out_mail_y(b[9]), .out_state_low(b[17:10]), .out_state_sum(b[25:18]), .out_fault(b[26]));
+          // The new state means nothing if the turn fails.
+          always @* if (cycle == READY)
+            assert(a[26] == b[26] && a[9:0] == b[9:0] && (a[26] || a[25:10] == b[25:10]));
+        endmodule
+        ";
+    let dir = TempDir::new("divided-turns");
+    // Products limit how finely a turn can be divided, so sums replace them for
+    // more steps.
+    let sums = SOURCE
+        .replace("s.sum * mail.value.b", "s.sum + mail.value.b")
+        .replace("y * 3", "y + 3");
+    assert!(!sums.contains('*'));
+    let mut proofs = 0;
+    for (source, cycles, last) in [(SOURCE, 2, 2), (SOURCE, 3, 3), (&sums, 4, 4), (&sums, 8, 6)] {
+        let compile = |cycles: u32, emit| {
+            compile_int(&source.replace("CYCLES", &cycles.to_string()), emit).unwrap()
+        };
+        let gold = compile(1, Emit::SystemVerilog).replace("ores_", "gold_");
+        let ours = compile(cycles, Emit::SystemVerilog);
+        let circt = export_verilog(&compile(cycles, Emit::Mlir), &dir.0);
+        let steps = ours.matches("// From cycle ").count();
+        assert_eq!(steps, last, "steps in {cycles} cycles");
+        let check = |ready: usize| CHECK.replace("READY", &ready.to_string()) + &gold;
+        for design in [&ours, &circt] {
+            let what = format!("divided over {cycles} cycles");
+            let ready = cycles as usize;
+            check_sequences(&check(ready), design, ready + 1, true, &what, &dir.0);
+            proofs += 1;
+        }
+        // Every step is needed.
+        check_sequences(&check(last - 1), &ours, last, false, "too early", &dir.0);
+    }
+    println!("DIVIDED_TURN_PASS: {proofs} proofs");
 }
 
 /// A pipeline puts out what its stages would if run one message at a time.
@@ -731,14 +919,14 @@ fn pipelines_deliver_every_message_in_order() {
         define class Pair implements OneWayMessage as val bool a; val bool bad; val bool keep; end
         define class Out implements OneWayMessage as val bool old; val bool a; end
         fnc check(bool bad): u8 { return (if bad then 255 else 0 fi) + 1; }
-        #[mailbox_capacity(CAP)]
+        #[mailbox_capacity(CAP), turn_cycles(ONE)]
         define serial actor First receives Item emits Pair as
           receive(ActorMail<Item> mail): void ::
             val checked = check(mail.value.bad_0);
             emit(Pair(!mail.value.a, keep: mail.value.keep, bad: mail.value.bad_1));
           end
         end
-        #[mailbox_capacity(CAP)]
+        #[mailbox_capacity(CAP), turn_cycles(TWO)]
         define serial actor Second receives Pair emits Out as
           state { let bool last: true }
           receive(ActorMail<Pair> mail): void ::
@@ -815,10 +1003,15 @@ fn pipelines_deliver_every_message_in_order() {
             end
           end
         endmodule";
-    // (capacity, cycles to drain, cycles to check). Capacity 1 leaves room to
-    // fail twice and then drain. Capacity 2 fills every mailbox and slot, but
-    // longer runs take too long to prove.
-    const SIZES: [(usize, usize, usize); 2] = [(1, 7, 16), (2, 11, 14)];
+    // (capacity, cycles of each stage's turn, cycles to check). Capacity 1 leaves
+    // room to fail twice and then drain. Capacity 2 fills every mailbox and slot,
+    // but longer runs take too long to prove.
+    const SIZES: [(usize, [usize; 2], usize); 4] = [
+        (1, [1, 1], 16),
+        (2, [1, 1], 14),
+        (1, [1, 2], 18),
+        (1, [2, 1], 18),
+    ];
     // What each deliberately wrong design does, and the capacity that shows it.
     const MUTANTS: &[(usize, &str, &str, &str)] = &[
         (
@@ -872,26 +1065,56 @@ fn pipelines_deliver_every_message_in_order() {
             ".restart(1'b0)",
         ),
     ];
+    // The same for a longer turn in the second stage, with capacity 1.
+    const LONGER: &[(&str, &str, &str)] = &[
+        (
+            "begins a turn without a message",
+            "wire busy = count != 2'd0 && ",
+            "wire busy = ",
+        ),
+        (
+            "overwrites a waiting message",
+            "(!pending || out_ready)",
+            "1'b1",
+        ),
+        (
+            "never ends a longer turn",
+            "else if (busy) step <= step + 1'd1;",
+            "",
+        ),
+    ];
+    let mut refuted = 0;
     let dir = TempDir::new("pipelines");
     let mut proofs = 0;
-    for (capacity, drain, steps) in SIZES {
+    for (capacity, cycles, steps) in SIZES {
+        // The limit in the proposal, with the longer of the two turns.
+        let longest = cycles[0].max(cycles[1]);
+        let drain = (2 * capacity + 1) * longest + 2 * capacity + 2;
         let source = SOURCE.replace("CAP", &capacity.to_string());
+        let source = source.replace("ONE", &cycles[0].to_string());
+        let source = source.replace("TWO", &cycles[1].to_string());
         let check = CHECK.replace("DRAIN", &format!("5'd{drain}"));
         let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
         let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
         for design in [&ours, &circt] {
-            let what = format!("capacity {capacity}");
+            let what = format!("capacity {capacity}, cycles {cycles:?}");
             check_sequences(&check, design, steps, true, &what, &dir.0);
             proofs += 1;
         }
-        for (_, what, from, to) in MUTANTS.iter().filter(|m| m.0 == capacity) {
+        let mutants: Vec<_> = match cycles {
+            [1, 1] => {
+                let fitting = MUTANTS.iter().filter(|m| m.0 == capacity);
+                fitting.map(|m| (m.1, m.2, m.3)).collect()
+            }
+            [1, 2] => LONGER.to_vec(),
+            _ => vec![],
+        };
+        for (what, from, to) in mutants {
             let wrong = ours.replace(from, to);
             assert_ne!(ours, wrong, "{what}");
             check_sequences(&check, &wrong, steps, false, what, &dir.0);
+            refuted += 1;
         }
     }
-    println!(
-        "ACTOR_PIPELINE_PASS: {proofs} proofs of 16 cycles (capacity 1) and 14 (capacity 2); {} mutants refuted",
-        MUTANTS.len()
-    );
+    println!("ACTOR_PIPELINE_PASS: {proofs} proofs of 14 to 18 cycles; {refuted} mutants refuted");
 }

@@ -43,9 +43,11 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 * `+`, `-`, `*` and unary `-` are checked. A module that can overflow gets an
   `out_fault` port; on a fault `out_result` is 0. Constants are computed at
   compile time, so a constant overflow is a compile error.
-* `*` works on the 8- and 16-bit types. On wider types, including `int`, it is the
-  error `HDL_MULTIPLY_WIDTH` unless both sides are constants, because a product
-  that wide is too slow for one clock cycle.
+* `*` works everywhere on the 8- and 16-bit types. On wider types, including
+  `int`, it is too slow for one clock cycle, so unless both sides are constants it
+  needs an actor with `turn_cycles` (below). A function that multiplies them must
+  be called by such an actor, and has no module of its own; otherwise it is the
+  error `HDL_MULTIPLY_WIDTH`.
 * The longer spellings `int8` to `int64`, `uint8` to `uint64` and `boolean` name
   the same types.
 * Each integer type has its own range, and a result outside it is a fault.
@@ -72,8 +74,7 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
   count as one yet. Shadowing is an error, and variables end with their block
   or arm. Statements and arms nest or follow each other at most 64 deep.
-* Not supported yet: mutable variables, imports, division, and multiplication of
-  32- and 64-bit types.
+* Not supported yet: mutable variables, imports and division.
 
 ### Clocked actors
 
@@ -103,11 +104,22 @@ end
 
 * `ores_Accumulator` has one clock, a synchronous active-high reset, and
   ready/valid ports for messages (`in_*`) and replies (`out_*`). It completes
-  at most one turn per cycle. `ores_Accumulator_turn` is the logic of one turn.
+  at most one turn per cycle, unless it declares longer turns.
+  `ores_Accumulator_turn` is the logic of one turn.
 * A turn that overflows changes no state, replies with `out_error`, and raises
   `fault`. The actor then waits for `restart` with its queued mail intact.
 * `mailbox_capacity` is required, from 1 to 64. The mailbox is made of
   registers, so a large one is expensive.
+* `#[mailbox_capacity(2), turn_cycles(4)]` makes every turn take exactly four clock
+  cycles, from 1 (the default) to 1,024, so that it can do more work at the same
+  clock speed. This is section 9 of the proposal, which is **not decided yet**.
+  * The compiler divides the work over the cycles. It may leave some unused if
+    more steps would not help.
+  * All effects of a turn happen at the end of its last cycle, and until then its
+    message keeps its place in the mailbox. A turn that fails is no shorter.
+  * A turn with too few cycles for its work is the error `HDL_TURN_CYCLES`, which
+    says how many it needs. A 32-bit product needs 2 and a 64-bit one 4. Products
+    that use each other's results add up; others can share the same cycles.
 * `receive` returns `void` and answers with
   `mail.respond_with(...).or_throw()`, as atto-spec
   `decisions/2026-12-31-open-surface-forms.md` (Q9) rules. The answer is one
@@ -119,7 +131,7 @@ end
 * Messages are classes that implement `UnaryRequest<T>`, or `OneWayMessage` in a
   pipeline (below). `T` and the fields are
   any of the types above.
-* Not supported yet: `send` to a given actor, and turns of several cycles.
+* Not supported yet: `send` to a given actor.
 
 ### Actor pipelines
 
@@ -182,13 +194,21 @@ define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());
 
 * `tests/multiply.rs` runs in the `multiply` CI job and checks the products. It
   compiles the generated Verilog of both back ends with Verilator and compares
-  it with exact arithmetic on every pair of values.
+  it with exact arithmetic: on every pair of 8- and 16-bit values, and on a
+  sample of about 16 million pairs for each 32- and 64-bit design, which includes
+  all pairs of values near a power of two.
 
 * `tests/clocked_actor.rs` and `tests/actor_pipeline.rs` check what one turn does
   and what is rejected. `tests/circt.rs` proves actors and two-stage pipelines on
   every input sequence of a fixed number of cycles, which is not a proof for all
   time. `tests/clocked-actor-rtl.mjs` and `tests/actor-pipeline-rtl.mjs` simulate
   longer random runs.
+
+* `tests/turn_cycles.rs` checks which turns of several cycles are accepted, and
+  that dividing a turn does not change its result. `src/steps.rs` checks the method
+  used for wide products on every pair of 8-bit values. `tests/circt.rs` proves
+  when a longer turn begins and ends, and that a divided turn equals an undivided
+  one for all inputs.
 
 * `tests/ecp5.rs` runs in the `ecp5` CI job. It places actors on a real FPGA
   family and checks their clock speed; see below. It also runs the two
@@ -198,8 +218,8 @@ No check has run on a physical device.
 
 ## Size and speed on an FPGA
 
-An actor does a whole turn in one clock cycle, so a longer turn means a slower
-clock for everything on that clock. These are the results for a Lattice ECP5
+Without `turn_cycles`, an actor does a whole turn in one clock cycle, so more work
+in a turn means a slower clock for everything on that clock. These are the results for a Lattice ECP5
 LFE5U-25F (24,288 LUTs) in its slowest speed grade, placed with three seeds by
 the Yosys and nextpnr versions pinned in `.github/workflows/atto-hdl-rust.yml`.
 Speeds are the tool's estimates for paths between registers.
@@ -222,16 +242,37 @@ Speeds are the tool's estimates for paths between registers.
 | One `i16` multiplication | 87 | 85 | 90 to 93 |
 | One `i16` multiplication and one addition | 152 | 101 | 88 to 90 |
 
+These designs take several cycles for each turn:
+
+| Design | Cycles | LUTs | Flip-flops | Multiplier blocks | MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Eight `int` additions | 2 | 1124 | 1416 | 0 | 74 to 76 |
+| Eight `int` additions | 4 | 1188 | 1611 | 0 | 101 to 104 |
+| Eight `int` additions | 8 | 1126 | 1808 | 0 | 129 to 132 |
+| One `i16` multiplication | 2 | 81 | 118 | 1 | 133 to 140 |
+| One `u32` multiplication | 2 | 338 | 263 | 4 | 91 to 96 |
+| One `i32` multiplication | 2 | 345 | 264 | 4 | 90 to 94 |
+| One `i32` multiplication | 3 | 249 | 351 | 4 | 127 to 132 |
+| One `i32` multiplication and one addition | 4 | 437 | 415 | 4 | 110 to 111 |
+| One `u64` multiplication | 4 | 773 | 1124 | 16 | 101 to 107 |
+| One `i64` multiplication | 4 | 898 | 1134 | 16 | 99 to 106 |
+| One `i64` multiplication | 6 | 1164 | 1169 | 16 | 105 to 118 |
+| One `i64` multiplication and one addition | 6 | 975 | 1362 | 16 | 102 to 104 |
+
 * Each further checked 64-bit addition in a turn adds a little over 2 ns.
 * Each addition after the first also adds a 64-bit message field here, and so
   two more 64-bit mailbox registers.
 * A large mailbox is the limit in both size and speed: from 16 messages up, its
   slowest path has less logic than one addition and is mostly wiring.
-* Each multiplication above also uses one of the chip's 28 multiplier blocks. The
+* Each 8- or 16-bit multiplication uses one of the chip's 28 multiplier blocks. The
   block takes about the same time whatever the width, so 8 bits are not much
   faster than 16.
-* A 32-bit multiplication needs four blocks and reached only 56 to 64 MHz, which
-  is why it is rejected until a turn can take several cycles.
+* The fewest cycles for a product follow from these speeds. A 32-bit one in one
+  cycle reached only 56 to 64 MHz, and an `i64` one in three only 62 to 66.
+* A 64-bit product takes 16 blocks, so this chip has room for one. Steps do not
+  share a multiplier yet.
+* More cycles stop helping once the multiplier block is the longest step. One
+  product then uses 3 (32 bits) or 5 (64 bits) of its cycles.
 * CI fails if a design falls below about 80% of these speeds.
 
 ## Toward the canonical front end
