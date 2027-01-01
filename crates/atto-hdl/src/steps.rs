@@ -110,8 +110,8 @@ const MAX_NODES: usize = 1 << 16;
 const DIGIT: u32 = MAX_MULTIPLY_BITS;
 
 /// The fewest cycles for one product, the same for every target. On an ECP5 these
-/// allow about 90 MHz, like a 16-bit product in one cycle. One cycle less gives
-/// only about 60.
+/// allow about 90 MHz or more, like a 16-bit product in one cycle. With one cycle
+/// less, `i32`, `u32` and `i64` reach only about 60, and `u64` about 80.
 fn product_cycles(bits: u32) -> u32 {
     match bits {
         64 => 4,

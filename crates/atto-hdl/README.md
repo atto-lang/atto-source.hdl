@@ -218,8 +218,8 @@ No check has run on a physical device.
 
 ## Size and speed on an FPGA
 
-An actor does a whole turn in one clock cycle, so a longer turn means a slower
-clock for everything on that clock. These are the results for a Lattice ECP5
+Without `turn_cycles`, an actor does a whole turn in one clock cycle, so more work
+in a turn means a slower clock for everything on that clock. These are the results for a Lattice ECP5
 LFE5U-25F (24,288 LUTs) in its slowest speed grade, placed with three seeds by
 the Yosys and nextpnr versions pinned in `.github/workflows/atto-hdl-rust.yml`.
 Speeds are the tool's estimates for paths between registers.
@@ -242,16 +242,37 @@ Speeds are the tool's estimates for paths between registers.
 | One `i16` multiplication | 87 | 85 | 90 to 93 |
 | One `i16` multiplication and one addition | 152 | 101 | 88 to 90 |
 
+These designs take several cycles for each turn:
+
+| Design | Cycles | LUTs | Flip-flops | Multiplier blocks | MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Eight `int` additions | 2 | 1124 | 1416 | 0 | 74 to 76 |
+| Eight `int` additions | 4 | 1188 | 1611 | 0 | 101 to 104 |
+| Eight `int` additions | 8 | 1126 | 1808 | 0 | 129 to 132 |
+| One `i16` multiplication | 2 | 81 | 118 | 1 | 133 to 140 |
+| One `u32` multiplication | 2 | 338 | 263 | 4 | 91 to 96 |
+| One `i32` multiplication | 2 | 345 | 264 | 4 | 90 to 94 |
+| One `i32` multiplication | 3 | 249 | 351 | 4 | 127 to 132 |
+| One `i32` multiplication and one addition | 4 | 437 | 415 | 4 | 110 to 111 |
+| One `u64` multiplication | 4 | 773 | 1124 | 16 | 101 to 107 |
+| One `i64` multiplication | 4 | 898 | 1134 | 16 | 99 to 106 |
+| One `i64` multiplication | 6 | 1164 | 1169 | 16 | 105 to 118 |
+| One `i64` multiplication and one addition | 6 | 975 | 1362 | 16 | 102 to 104 |
+
 * Each further checked 64-bit addition in a turn adds a little over 2 ns.
 * Each addition after the first also adds a 64-bit message field here, and so
   two more 64-bit mailbox registers.
 * A large mailbox is the limit in both size and speed: from 16 messages up, its
   slowest path has less logic than one addition and is mostly wiring.
-* Each multiplication above also uses one of the chip's 28 multiplier blocks. The
+* Each 8- or 16-bit multiplication uses one of the chip's 28 multiplier blocks. The
   block takes about the same time whatever the width, so 8 bits are not much
   faster than 16.
-* A 32-bit multiplication needs four blocks and reached only 56 to 64 MHz, which
-  is why it is rejected until a turn can take several cycles.
+* The fewest cycles for a product follow from these speeds. A 32-bit one in one
+  cycle reached only 56 to 64 MHz, and an `i64` one in three only 62 to 66.
+* A 64-bit product takes 16 blocks, so this chip has room for one. Steps do not
+  share a multiplier yet.
+* More cycles stop helping once the multiplier block is the longest step. One
+  product then uses 3 (32 bits) or 5 (64 bits) of its cycles.
 * CI fails if a design falls below about 80% of these speeds.
 
 ## Toward the canonical front end
