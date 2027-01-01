@@ -8,7 +8,7 @@ use crate::error::{fail, Fail};
 use crate::hir::MAX_EXPR_DEPTH;
 use crate::int_hir::{
     Actor, ArithOp, CmpOp, Emission, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline,
-    StateField, Turn, Ty, Value,
+    StateField, Turn, Ty, Value, MAX_MULTIPLY_BITS,
 };
 
 const MAX_PARAMS: usize = 16;
@@ -1467,7 +1467,7 @@ impl<'a> Parser<'a> {
     }
 
     // Precedence, loosest to tightest: `? :`, `||`, `&&`, `^^`, comparison,
-    // `+ -`, unary.
+    // `+ -`, `*`, unary.
     fn expression(&mut self, d: usize) -> Result<Expr, Fail> {
         let cond = self.logic(d, LogicOp::Or, &["||", "or"], |p, d| {
             p.logic(d, LogicOp::And, &["&&", "and"], Self::exclusive)
@@ -1556,7 +1556,7 @@ impl<'a> Parser<'a> {
     }
 
     fn additive(&mut self, d: usize) -> Result<Expr, Fail> {
-        let mut a = self.unary(d)?;
+        let mut a = self.multiplicative(d)?;
         loop {
             let op = match self.peek().value.as_str() {
                 "+" => ArithOp::Add,
@@ -1564,9 +1564,19 @@ impl<'a> Parser<'a> {
                 _ => return Ok(a),
             };
             let at = self.take().at;
-            let b = self.unary(d)?;
+            let b = self.multiplicative(d)?;
             a = self.arith(op, a, b, at)?;
         }
+    }
+
+    fn multiplicative(&mut self, d: usize) -> Result<Expr, Fail> {
+        let mut a = self.unary(d)?;
+        while self.is("*") {
+            let at = self.take().at;
+            let b = self.unary(d)?;
+            a = self.arith(ArithOp::Mul, a, b, at)?;
+        }
+        Ok(a)
     }
 
     /// Two literals stay a literal, which is computed once its type is known.
@@ -1799,7 +1809,8 @@ impl<'a> Parser<'a> {
 const OVERFLOW: &str = "constant is out of range for its type";
 
 /// Replace arithmetic on constants by its value, so a constant overflow is a
-/// compile error instead of a circuit that always faults.
+/// compile error instead of a circuit that always faults. What is left becomes
+/// hardware, so this is also where a multiplication can be too wide.
 fn fold(e: &mut Expr, at: usize) -> Result<(), Fail> {
     let Expr::Arith { op, ty, lhs, rhs } = e else {
         return Ok(());
@@ -1809,6 +1820,13 @@ fn fold(e: &mut Expr, at: usize) -> Result<(), Fail> {
             Some(v) => *e = Expr::Const(Value::Int(*ty, v)),
             None => return fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
         }
+    } else if *op == ArithOp::Mul && ty.bits > MAX_MULTIPLY_BITS {
+        let detail = format!(
+            "{} is too wide to multiply in one clock cycle; \
+             use a type of at most {MAX_MULTIPLY_BITS} bits",
+            spell(Ty::Int(*ty))
+        );
+        return fail("HDL_MULTIPLY_WIDTH", at, detail);
     }
     Ok(())
 }

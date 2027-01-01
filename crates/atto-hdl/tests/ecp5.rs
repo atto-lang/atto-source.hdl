@@ -93,6 +93,33 @@ end
     )
 }
 
+/// An actor that answers with the value of `expr`, over the fields `a` and `b`
+/// of a message and its last answer `s.last`.
+fn scaler(ty: &str, expr: &str) -> String {
+    format!(
+        "define class Scale implements UnaryRequest<{ty}> as
+  val {ty} a;
+  val {ty} b;
+end
+
+#[mailbox_capacity(2)]
+define serial actor Scaler as
+  state {{
+    let {ty} last: 0
+  }}
+
+  receive(ActorMail<Scale> mail): void ::
+    val last = self.handle_state(critical-write |s| -> {{
+      s.last = {expr};
+      return s.last
+    }});
+    mail.respond_with(last).or_throw();
+  end
+end
+"
+    )
+}
+
 fn designs() -> Vec<Design> {
     let fixture =
         |path: &str| std::fs::read_to_string(format!("{ROOT}/tests/fixtures/{path}")).unwrap();
@@ -136,7 +163,65 @@ fn designs() -> Vec<Design> {
             simulate: None,
         });
     }
+    let product = "mail.value.a * mail.value.b";
+    for (ty, floor_mhz) in [
+        ("u8", 1.0),
+        ("i8", 1.0),
+        ("u16", 1.0),
+        ("i16", 1.0),
+        ("u32", 1.0),
+        ("i32", 1.0),
+    ] {
+        for (backend, via) in [(Emit::SystemVerilog, "sv"), (Emit::Mlir, "circt")] {
+            all.push(Design {
+                label: format!("{ty} multiplication ({via})"),
+                module: "ores_Scaler",
+                source: scaler(ty, product),
+                backend,
+                floor_mhz,
+                simulate: Some(("multiply-actor-rtl.mjs", ty)),
+            });
+        }
+    }
+    for ty in ["i16", "i32"] {
+        all.push(Design {
+            label: format!("{ty} multiplication and addition"),
+            module: "ores_Scaler",
+            source: scaler(ty, &format!("s.last + {product}")),
+            backend: Emit::SystemVerilog,
+            floor_mhz: 1.0,
+            simulate: None,
+        });
+    }
     all
+}
+
+/// What the ECP5 multiplier block does when its registers are unused, as here.
+/// Yosys only knows it as a black box.
+fn multiplier() -> String {
+    let bits = |port: &str, width: usize| {
+        let bits: Vec<String> = (0..width).rev().map(|k| format!("{port}{k}")).collect();
+        bits.join(", ")
+    };
+    let mut inputs = vec!["SIGNEDA, SIGNEDB, SOURCEA, SOURCEB".to_string()];
+    for port in ["A", "B", "C", "SRIA", "SRIB"] {
+        inputs.push(bits(port, 18));
+    }
+    for port in ["CLK", "CE", "RST"] {
+        inputs.push(bits(port, 4));
+    }
+    format!(
+        "module MULT18X18D(input {}, output {});
+  wire signed [18:0] a = {{SIGNEDA & A17, {}}}, b = {{SIGNEDB & B17, {}}};
+  assign {{{}}} = a * b;
+endmodule
+",
+        inputs.join(", "),
+        bits("P", 36),
+        bits("A", 18),
+        bits("B", 18),
+        bits("P", 36),
+    )
 }
 
 /// The data ports of a module as (is an input, width, name), from our own
@@ -218,7 +303,15 @@ fn cells(netlist: &Path, module: &str) -> BTreeMap<String, usize> {
     // Anything else would be a latch, a memory or an unresolved module.
     for kind in counts.keys() {
         assert!(
-            ["LUT4", "CCU2C", "PFUMX", "L6MUX21", "TRELLIS_FF"].contains(&kind.as_str()),
+            [
+                "LUT4",
+                "CCU2C",
+                "PFUMX",
+                "L6MUX21",
+                "TRELLIS_FF",
+                "MULT18X18D"
+            ]
+            .contains(&kind.as_str()),
             "unexpected cell {kind} in {module}: {counts:?}"
         );
     }
@@ -291,11 +384,12 @@ fn synthesize(design: &Design, dir: &Path) -> BTreeMap<String, usize> {
     let module = design.module;
     std::fs::write(dir.join("design.sv"), rtl).unwrap();
     std::fs::write(dir.join("top.sv"), harness(module, &ports(&ours, module))).unwrap();
+    std::fs::write(dir.join("multiplier.v"), multiplier()).unwrap();
     // `cells_sim.v` turns each FPGA cell back into plain Verilog, so that the
     // synthesized circuit can be simulated.
     let alone = format!(
         "read_verilog -sv design.sv; synth_ecp5 -top {module}; check -assert; \
-         write_json cells.json; techmap -autoproc -map +/ecp5/cells_sim.v; \
+         write_json cells.json; techmap -map multiplier.v; techmap -autoproc -map +/ecp5/cells_sim.v; \
          write_verilog -noattr netlist.v"
     );
     run("yosys", &["-Q", "-T", "-q", "-p", &alone], dir);
@@ -360,8 +454,10 @@ fn actors_fit_and_run_on_an_ecp5() {
     let speeds = in_parallel(designs.len() * SEEDS.len(), |job| {
         place(SEEDS[job % SEEDS.len()], &home(job / SEEDS.len()))
     });
-    println!("| Design | LUTs | Flip-flops | MHz, worst to best seed | Slowest path |");
-    println!("| --- | ---: | ---: | ---: | --- |");
+    println!(
+        "| Design | LUTs | Flip-flops | Multipliers | MHz, worst to best seed | Slowest path |"
+    );
+    println!("| --- | ---: | ---: | ---: | ---: | --- |");
     let mut slowest = BTreeMap::new();
     for (k, design) in designs.iter().enumerate() {
         let runs = &speeds[k * SEEDS.len()..][..SEEDS.len()];
@@ -374,11 +470,12 @@ fn actors_fit_and_run_on_an_ecp5() {
             .map(|(kind, ns)| format!("{kind} {ns:.1} ns"))
             .collect();
         println!(
-            "| {} | {} | {} | {:.0} to {best:.0} | {} |",
+            "| {} | {} | {} | {} | {:.0} to {best:.0} | {} |",
             design.label,
             // A carry cell occupies two LUTs.
             count("LUT4") + 2 * count("CCU2C"),
             count("TRELLIS_FF"),
+            count("MULT18X18D"),
             worst.mhz,
             path.join(", ")
         );

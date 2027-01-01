@@ -84,11 +84,17 @@ impl Value {
     }
 }
 
+/// A multiplication takes one clock cycle with the rest of its turn, which is
+/// too slow for 64-bit types.
+pub const MAX_MULTIPLY_BITS: u32 = 32;
+
 /// Checked arithmetic: overflow is a fault, never a wrapped value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArithOp {
     Add,
     Sub,
+    /// Only for types of at most [`MAX_MULTIPLY_BITS`] bits.
+    Mul,
 }
 
 impl ArithOp {
@@ -97,6 +103,8 @@ impl ArithOp {
         let exact = match self {
             ArithOp::Add => a + b,
             ArithOp::Sub => a - b,
+            // Two `u64` values can have a product beyond even `i128`.
+            ArithOp::Mul => a.checked_mul(b)?,
         };
         ty.contains(exact).then_some(exact)
     }

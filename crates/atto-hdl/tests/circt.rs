@@ -5,6 +5,7 @@
 //! cargo test --test circt -- --ignored
 //! ```
 
+use atto_hdl::int_hir::MAX_MULTIPLY_BITS;
 use atto_hdl::{backend::mlir, backend::sv, compile, compile_int, parse, Emit};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -445,6 +446,28 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
             } else {
                 format!("{{{bits}{{1'b1}}}}")
             };
+            // The product is exact at twice the width, and fits if it is between
+            // the type's limits. This trusts Yosys to multiply; `multiply.rs`
+            // checks the products themselves.
+            let wide = 2 * bits - 1;
+            let extend = |x: &str| match signed {
+                true => format!("{{{{{bits}{{{x}[{top}]}}}}, {x}}}"),
+                false => format!("{{{bits}'d0, {x}}}"),
+            };
+            let multiply = format!(
+                "wire {}[{wide}:0] full = {} * {};
+                 wire mul_f = {};",
+                if signed { "signed " } else { "" },
+                extend("in_a"),
+                extend("in_b"),
+                if signed {
+                    format!(
+                        "full > $signed({{1'b0, {max}}}) || full < -$signed({{1'b0, {max}}}) - 1"
+                    )
+                } else {
+                    format!("full > {max}")
+                },
+            );
             let literal = (1u128 << (bits - signed as u32)) - 1;
             let (is_max, at_max) = (format!("a == {literal}"), format!("in_a == {max}"));
             let ty = format!("{sign}{bits}");
@@ -454,8 +477,14 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
                 ("bool", "a < b", "lt", None),
                 ("bool", "a >= b", "~lt", None),
                 ("bool", &is_max, &at_max, None),
+                (&ty, "a * b", &format!("full[{top}:0]"), Some("mul_f")),
             ];
             for (returns, expr, value, fault) in cases {
+                if expr == "a * b" && bits > MAX_MULTIPLY_BITS {
+                    continue;
+                }
+                let start = std::time::Instant::now();
+                let multiply = if expr == "a * b" { &multiply } else { "" };
                 let source = format!("fnc f({ty} a, {ty} b): {returns} {{ return {expr}; }}");
                 let range = if returns == "bool" {
                     String::new()
@@ -470,6 +499,7 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
                     "module gold(input [{top}:0] in_a, input [{top}:0] in_b,
                                  output {range}out_result{port});
                      {defs}
+                     {multiply}
                      {body}
                      assign out_result = out_fault ? 0 : ({value});
                      endmodule\n"
@@ -480,6 +510,7 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
                     check_against_gold(&gold, design, "f", true, &dir.0);
                     proofs += 1;
                 }
+                println!("{ty} {expr}: {:.1}s", start.elapsed().as_secs_f32());
                 // Negative controls: the overflow check, and the order, of
                 // the other sign.
                 let wrong = match (expr, signed) {
@@ -491,6 +522,11 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
                         &format!("t_0[{bits}];"),
                         &format!("t_0[{bits}] ^ t_0[{top}];"),
                     ),
+                    ("a * b", true) => ours.replace(&format!("{{t_0[{top}]}}"), "{1'b0}"),
+                    ("a * b", false) => ours.replace(
+                        &format!("[{wide}:{bits}])"),
+                        &format!("[{}:{bits}])", wide - 1),
+                    ),
                     ("a < b", true) => ours.replace("logic signed", "logic"),
                     ("a < b", false) => ours.replace("logic [", "logic signed ["),
                     _ => continue,
@@ -501,7 +537,7 @@ fn sized_integer_operators_are_proved_for_all_inputs() {
             }
         }
     }
-    assert_eq!((proofs, refuted), (70, 14));
+    assert_eq!((proofs, refuted), (82, 20));
     println!("SIZED_INTEGER_PASS: {proofs} proofs; {refuted} mutants refuted");
 }
 
