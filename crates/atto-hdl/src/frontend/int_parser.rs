@@ -391,7 +391,14 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                     return fail("HDL_CALL_LIMIT", h.at, "the turn is too large to divide");
                 }
                 Err(Refused::Needs(n)) => {
-                    let detail = format!("this turn needs at least turn_cycles({n})");
+                    let detail = if n > MAX_TURN_CYCLES {
+                        format!(
+                            "this turn needs {n} cycles, but the most is {MAX_TURN_CYCLES}; \
+                             divide its work over the actors of a pipeline"
+                        )
+                    } else {
+                        format!("this turn needs at least turn_cycles({n})")
+                    };
                     return fail("HDL_TURN_CYCLES", h.at, detail);
                 }
             };

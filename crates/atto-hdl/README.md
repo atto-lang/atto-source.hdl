@@ -43,9 +43,11 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 * `+`, `-`, `*` and unary `-` are checked. A module that can overflow gets an
   `out_fault` port; on a fault `out_result` is 0. Constants are computed at
   compile time, so a constant overflow is a compile error.
-* `*` works on the 8- and 16-bit types. On wider types, including `int`, it is the
-  error `HDL_MULTIPLY_WIDTH` unless both sides are constants, because a product
-  that wide is too slow for one clock cycle.
+* `*` works everywhere on the 8- and 16-bit types. On wider types, including
+  `int`, it is too slow for one clock cycle, so unless both sides are constants it
+  needs an actor with `turn_cycles` (below). A function that multiplies them must
+  be called by such an actor, and has no module of its own; otherwise it is the
+  error `HDL_MULTIPLY_WIDTH`.
 * The longer spellings `int8` to `int64`, `uint8` to `uint64` and `boolean` name
   the same types.
 * Each integer type has its own range, and a result outside it is a fault.
@@ -72,8 +74,7 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
   count as one yet. Shadowing is an error, and variables end with their block
   or arm. Statements and arms nest or follow each other at most 64 deep.
-* Not supported yet: mutable variables, imports, division, and multiplication of
-  32- and 64-bit types.
+* Not supported yet: mutable variables, imports and division.
 
 ### Clocked actors
 
@@ -103,11 +104,22 @@ end
 
 * `ores_Accumulator` has one clock, a synchronous active-high reset, and
   ready/valid ports for messages (`in_*`) and replies (`out_*`). It completes
-  at most one turn per cycle. `ores_Accumulator_turn` is the logic of one turn.
+  at most one turn per cycle, unless it declares longer turns.
+  `ores_Accumulator_turn` is the logic of one turn.
 * A turn that overflows changes no state, replies with `out_error`, and raises
   `fault`. The actor then waits for `restart` with its queued mail intact.
 * `mailbox_capacity` is required, from 1 to 64. The mailbox is made of
   registers, so a large one is expensive.
+* `#[mailbox_capacity(2), turn_cycles(4)]` makes every turn take exactly four clock
+  cycles, from 1 (the default) to 1,024, so that it can do more work at the same
+  clock speed. This is section 9 of the proposal, which is **not decided yet**.
+  * The compiler divides the work over the cycles. It may leave some unused if
+    more steps would not help.
+  * All effects of a turn happen at the end of its last cycle, and until then its
+    message keeps its place in the mailbox. A turn that fails is no shorter.
+  * A turn with too few cycles for its work is the error `HDL_TURN_CYCLES`, which
+    says how many it needs. A 32-bit product needs 2 and a 64-bit one 4. Products
+    that use each other's results add up; others can share the same cycles.
 * `receive` returns `void` and answers with
   `mail.respond_with(...).or_throw()`, as atto-spec
   `decisions/2026-12-31-open-surface-forms.md` (Q9) rules. The answer is one
@@ -119,7 +131,7 @@ end
 * Messages are classes that implement `UnaryRequest<T>`, or `OneWayMessage` in a
   pipeline (below). `T` and the fields are
   any of the types above.
-* Not supported yet: `send` to a given actor, and turns of several cycles.
+* Not supported yet: `send` to a given actor.
 
 ### Actor pipelines
 
@@ -182,13 +194,21 @@ define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());
 
 * `tests/multiply.rs` runs in the `multiply` CI job and checks the products. It
   compiles the generated Verilog of both back ends with Verilator and compares
-  it with exact arithmetic on every pair of values.
+  it with exact arithmetic: on every pair of 8- and 16-bit values, and on a
+  sample of about 16 million pairs for each 32- and 64-bit design, which includes
+  all pairs of values near a power of two.
 
 * `tests/clocked_actor.rs` and `tests/actor_pipeline.rs` check what one turn does
   and what is rejected. `tests/circt.rs` proves actors and two-stage pipelines on
   every input sequence of a fixed number of cycles, which is not a proof for all
   time. `tests/clocked-actor-rtl.mjs` and `tests/actor-pipeline-rtl.mjs` simulate
   longer random runs.
+
+* `tests/turn_cycles.rs` checks which turns of several cycles are accepted, and
+  that dividing a turn does not change its result. `src/steps.rs` checks the method
+  used for wide products on every pair of 8-bit values. `tests/circt.rs` proves
+  when a longer turn begins and ends, and that a divided turn equals an undivided
+  one for all inputs.
 
 * `tests/ecp5.rs` runs in the `ecp5` CI job. It places actors on a real FPGA
   family and checks their clock speed; see below. It also runs the two

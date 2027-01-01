@@ -99,13 +99,13 @@ fn a_turn_says_how_many_cycles_it_needs() {
         ("i32", "a * b", 2),
         ("u32", "a * b + s.last", 2),
         ("u32", "a * 10", 2),
-        ("i64", "a * b", 3),
-        ("u64", "a * b", 3),
+        ("i64", "a * b", 4),
+        ("u64", "a * b", 4),
         // Side by side, and one after the other.
         ("i32", "a * a + b * b", 2),
         ("i32", "a * b * s.last", 4),
-        ("i64", "if a * b > 9 then a * 3 else b fi", 3),
-        ("i64", "(a * b + 1) * b", 6),
+        ("i64", "if a * b > 9 then a * 3 else b fi", 4),
+        ("i64", "(a * b + 1) * b", 8),
     ] {
         let source = |n| scaler(&cycles(n), ty, expr);
         for n in [needs, needs + 1, 64] {
@@ -117,6 +117,32 @@ fn a_turn_says_how_many_cycles_it_needs() {
             let wanted = format!("at least turn_cycles({needs})");
             assert!(error.to_string().contains(&wanted), "{ty} {expr}: {error}");
         }
+    }
+}
+
+/// The advice must be possible to follow.
+#[test]
+fn a_turn_can_need_more_than_the_maximum() {
+    // `n` products of 64 bits, each of which uses the one before.
+    let error = |n: usize| {
+        let calls: String = (1..n / 10)
+            .map(|k| format!("fnc f{k}(int x): int {{ return f{}(x)TEN; }} ", k - 1))
+            .collect();
+        let first = "fnc f0(int x): int { return xTEN; } ";
+        let functions = (first.to_string() + &calls).replace("TEN", &" * x".repeat(10));
+        let actor = scaler(&cycles(1), "int", &format!("f{}(a)", n / 10 - 1));
+        parse_int(&(functions + &actor))
+            .expect_err("too slow")
+            .to_string()
+    };
+    let possible = error(250);
+    assert!(
+        possible.contains("at least turn_cycles(1000)"),
+        "{possible}"
+    );
+    let impossible = error(260);
+    for part in ["HDL_TURN_CYCLES", "needs 1040 cycles", "1024", "pipeline"] {
+        assert!(impossible.contains(part), "{impossible}");
     }
 }
 

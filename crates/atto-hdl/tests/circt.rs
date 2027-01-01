@@ -864,23 +864,31 @@ fn divided_turns_equal_undivided_ones() {
         endmodule
         ";
     let dir = TempDir::new("divided-turns");
-    let compile = |cycles: u32, emit| {
-        compile_int(&SOURCE.replace("CYCLES", &cycles.to_string()), emit).unwrap()
-    };
-    let gold = compile(1, Emit::SystemVerilog).replace("ores_", "gold_");
+    // Products limit how finely a turn can be divided, so sums replace them for
+    // more steps.
+    let sums = SOURCE
+        .replace("s.sum * mail.value.b", "s.sum + mail.value.b")
+        .replace("y * 3", "y + 3");
+    assert!(!sums.contains('*'));
     let mut proofs = 0;
-    for cycles in [2, 3, 5] {
+    for (source, cycles, last) in [(SOURCE, 2, 2), (SOURCE, 3, 3), (&sums, 4, 4), (&sums, 8, 6)] {
+        let compile = |cycles: u32, emit| {
+            compile_int(&source.replace("CYCLES", &cycles.to_string()), emit).unwrap()
+        };
+        let gold = compile(1, Emit::SystemVerilog).replace("ores_", "gold_");
         let ours = compile(cycles, Emit::SystemVerilog);
         let circt = export_verilog(&compile(cycles, Emit::Mlir), &dir.0);
-        let check = |ready: u32| CHECK.replace("READY", &ready.to_string()) + &gold;
-        let steps = cycles as usize + 1;
+        let steps = ours.matches("// From cycle ").count();
+        assert_eq!(steps, last, "steps in {cycles} cycles");
+        let check = |ready: usize| CHECK.replace("READY", &ready.to_string()) + &gold;
         for design in [&ours, &circt] {
             let what = format!("divided over {cycles} cycles");
-            check_sequences(&check(cycles), design, steps, true, &what, &dir.0);
+            let ready = cycles as usize;
+            check_sequences(&check(ready), design, ready + 1, true, &what, &dir.0);
             proofs += 1;
         }
-        // The last cycle is needed.
-        check_sequences(&check(cycles - 1), &ours, steps, false, "too early", &dir.0);
+        // Every step is needed.
+        check_sequences(&check(last - 1), &ours, last, false, "too early", &dir.0);
     }
     println!("DIVIDED_TURN_PASS: {proofs} proofs");
 }
@@ -1050,6 +1058,25 @@ fn pipelines_deliver_every_message_in_order() {
             ".restart(1'b0)",
         ),
     ];
+    // The same for a longer turn in the second stage, with capacity 1.
+    const LONGER: &[(&str, &str, &str)] = &[
+        (
+            "begins a turn without a message",
+            "wire busy = count != 2'd0 && ",
+            "wire busy = ",
+        ),
+        (
+            "overwrites a waiting message",
+            "(!pending || out_ready)",
+            "1'b1",
+        ),
+        (
+            "never ends a longer turn",
+            "else if (busy) step <= step + 1'd1;",
+            "",
+        ),
+    ];
+    let mut refuted = 0;
     let dir = TempDir::new("pipelines");
     let mut proofs = 0;
     for (capacity, cycles, steps) in SIZES {
@@ -1067,14 +1094,20 @@ fn pipelines_deliver_every_message_in_order() {
             check_sequences(&check, design, steps, true, &what, &dir.0);
             proofs += 1;
         }
-        for (_, what, from, to) in MUTANTS.iter().filter(|m| m.0 == capacity && longest == 1) {
+        let mutants: Vec<_> = match cycles {
+            [1, 1] => {
+                let fitting = MUTANTS.iter().filter(|m| m.0 == capacity);
+                fitting.map(|m| (m.1, m.2, m.3)).collect()
+            }
+            [1, 2] => LONGER.to_vec(),
+            _ => vec![],
+        };
+        for (what, from, to) in mutants {
             let wrong = ours.replace(from, to);
             assert_ne!(ours, wrong, "{what}");
             check_sequences(&check, &wrong, steps, false, what, &dir.0);
+            refuted += 1;
         }
     }
-    println!(
-        "ACTOR_PIPELINE_PASS: {proofs} proofs of 16 cycles (capacity 1) and 14 (capacity 2); {} mutants refuted",
-        MUTANTS.len()
-    );
+    println!("ACTOR_PIPELINE_PASS: {proofs} proofs of 14 to 18 cycles; {refuted} mutants refuted");
 }

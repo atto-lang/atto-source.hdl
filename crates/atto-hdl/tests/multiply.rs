@@ -262,8 +262,8 @@ fn wide_products_match_exact_arithmetic() {
     for (ty, signed, bits, fewest) in [
         ("i32", true, 32, 2),
         ("u32", false, 32, 2),
-        ("i64", true, 64, 3),
-        ("u64", false, 64, 3),
+        ("i64", true, 64, 4),
+        ("u64", false, 64, 4),
     ] {
         let simulate = |rtl: &str, cycles: u32, name: &str| {
             let program = CHECK_TURN.replace("CYCLES", &cycles.to_string());
@@ -319,8 +319,10 @@ fn wide_products_match_exact_arithmetic() {
                 if name == "wrong-sign" && !signed {
                     continue;
                 }
-                // The lowest digits have no sign, so change every product.
-                let count = if name == "wrong-sign" { usize::MAX } else { 1 };
+                // Change every place. The lowest digits have no sign, and in the
+                // first addition of an unsigned product a carry needs factors so
+                // large that the product does not fit anyway.
+                let count = if name == "no-overflow" { 1 } else { usize::MAX };
                 let wrong = ours.replacen(from, to, count);
                 assert_ne!(ours, wrong, "{name}");
                 assert_eq!(simulate(&wrong, cycles, name), None, "{ty}: {name} passed");

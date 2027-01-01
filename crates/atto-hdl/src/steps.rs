@@ -109,10 +109,12 @@ const MAX_NODES: usize = 1 << 16;
 /// Wide products are made of products of digits with this many bits.
 const DIGIT: u32 = MAX_MULTIPLY_BITS;
 
-/// The fewest cycles for one product, the same for every target.
+/// The fewest cycles for one product, the same for every target. On an ECP5 these
+/// allow about 90 MHz, like a 16-bit product in one cycle. One cycle less gives
+/// only about 60.
 fn product_cycles(bits: u32) -> u32 {
     match bits {
-        64 => 3,
+        64 => 4,
         32 => 2,
         _ => 0,
     }
