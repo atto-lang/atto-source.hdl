@@ -3,6 +3,7 @@
 //! sign, so signedness is explicit in the operations.
 
 use crate::int_hir::{ArithOp, CmpOp, Expr, Function, Library, LogicOp, Ty, Value};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 pub fn emit(library: &Library) -> String {
@@ -35,7 +36,11 @@ fn module(f: &Function, out: &mut String) {
         ports.push("out out_fault : i1".into());
     }
     let _ = writeln!(out, "hw.module @ores_{}({}) {{", f.name, ports.join(", "));
-    let mut body = Body { out, next: 0 };
+    let mut body = Body {
+        out,
+        next: 0,
+        locals: HashMap::new(),
+    };
     let (value, fault) = body.value(&f.body);
     let ty = spell(ty);
     match fault {
@@ -57,6 +62,8 @@ fn module(f: &Function, out: &mut String) {
 struct Body<'a> {
     out: &'a mut String,
     next: usize,
+    /// The SSA value of each variable; a reused name replaces an ended one.
+    locals: HashMap<String, String>,
 }
 
 impl Body<'_> {
@@ -97,6 +104,13 @@ impl Body<'_> {
         match e {
             Expr::Input { name, .. } => (format!("%in_{}", name), None),
             Expr::Const(v) => (self.constant(*v), None),
+            Expr::Local { name, .. } => (self.locals[name].clone(), None),
+            Expr::Let { name, value, body } => {
+                let (v, fv) = self.value(value);
+                self.locals.insert(name.clone(), v);
+                let (v, fb) = self.value(body);
+                (v, self.either(fv, fb))
+            }
             Expr::Arith { op, lhs, rhs } => {
                 let (a, fa) = self.value(lhs);
                 let (b, fb) = self.value(rhs);

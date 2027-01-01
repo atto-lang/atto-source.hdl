@@ -1,6 +1,7 @@
 //! SystemVerilog back end for the `int` profile: one module per function.
 
 use crate::int_hir::{ArithOp, CmpOp, Expr, Function, Library, LogicOp, Ty, Value};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 pub fn emit(library: &Library) -> String {
@@ -31,9 +32,9 @@ fn module(f: &Function, out: &mut String) {
         .collect();
     let ty = f.body.ty();
     ports.push(format!("    output {} out_result", logic(ty)));
-    let mut wires = String::new();
-    let mut next = 0;
-    let (value, fault) = lower(&f.body, &mut wires, &mut next);
+    let mut body = Body::default();
+    let (value, fault) = body.lower(&f.body);
+    let wires = body.wires;
     if fault.is_some() {
         ports.push("    output logic out_fault".into());
     }
@@ -57,100 +58,121 @@ fn module(f: &Function, out: &mut String) {
     out.push_str("endmodule\n");
 }
 
-/// Returns the value and the condition under which computing it faults.
-/// Every `int` operand is a signed 64-bit name or literal, so comparisons are
-/// signed and the 65-bit wires below sign-extend their operands.
-fn lower(e: &Expr, wires: &mut String, next: &mut usize) -> (String, Option<String>) {
-    let either = |a: Option<String>, b: Option<String>| match (a, b) {
-        (Some(a), Some(b)) => Some(format!("({} | {})", a, b)),
-        (a, b) => a.or(b),
-    };
-    match e {
-        Expr::Input { name, .. } => (format!("in_{}", name), None),
-        Expr::Const(Value::Int(v)) => (format!("64'sh{:016x}", v), None),
-        Expr::Const(Value::Bool(v)) => (format!("1'b{}", *v as u8), None),
-        Expr::Arith { op, lhs, rhs } => {
-            let (a, fa) = lower(lhs, wires, next);
-            let (b, fb) = lower(rhs, wires, next);
-            let n = *next;
-            *next += 1;
-            let op = match op {
-                ArithOp::Add => "+",
-                ArithOp::Sub => "-",
-            };
-            let _ = write!(
-                wires,
-                "    wire signed [64:0] t_{n} = {a} {op} {b};\n    \
+#[derive(Default)]
+struct Body {
+    wires: String,
+    next: usize,
+    /// The wire of each variable; a reused name replaces an ended one.
+    locals: HashMap<String, String>,
+}
+
+impl Body {
+    /// Returns the value and the condition under which computing it faults.
+    /// Every `int` operand is a signed 64-bit name or literal, so comparisons are
+    /// signed and the 65-bit wires below sign-extend their operands.
+    fn lower(&mut self, e: &Expr) -> (String, Option<String>) {
+        let either = |a: Option<String>, b: Option<String>| match (a, b) {
+            (Some(a), Some(b)) => Some(format!("({} | {})", a, b)),
+            (a, b) => a.or(b),
+        };
+        match e {
+            Expr::Input { name, .. } => (format!("in_{}", name), None),
+            Expr::Local { name, .. } => (self.locals[name].clone(), None),
+            Expr::Let { name, value, body } => {
+                let ty = logic(value.ty()).replace("logic", "wire");
+                let (v, fv) = self.lower(value);
+                let wire = format!("l_{}", self.next);
+                self.next += 1;
+                let _ = writeln!(self.wires, "    {ty} {wire} = {v};");
+                self.locals.insert(name.clone(), wire);
+                let (v, fb) = self.lower(body);
+                (v, either(fv, fb))
+            }
+            Expr::Const(Value::Int(v)) => (format!("64'sh{:016x}", v), None),
+            Expr::Const(Value::Bool(v)) => (format!("1'b{}", *v as u8), None),
+            Expr::Arith { op, lhs, rhs } => {
+                let (a, fa) = self.lower(lhs);
+                let (b, fb) = self.lower(rhs);
+                let n = self.next;
+                self.next += 1;
+                let op = match op {
+                    ArithOp::Add => "+",
+                    ArithOp::Sub => "-",
+                };
+                let _ = write!(
+                    self.wires,
+                    "    wire signed [64:0] t_{n} = {a} {op} {b};\n    \
                  wire signed [63:0] v_{n} = t_{n}[63:0];\n"
-            );
-            // The exact result fits when both top bits agree.
-            let fault = format!("(t_{n}[64] ^ t_{n}[63])");
-            (format!("v_{n}"), either(either(fa, fb), Some(fault)))
-        }
-        Expr::Compare { op, lhs, rhs } => {
-            let (a, fa) = lower(lhs, wires, next);
-            let (b, fb) = lower(rhs, wires, next);
-            let op = match op {
-                CmpOp::Eq => "==",
-                CmpOp::Ne => "!=",
-                CmpOp::Lt => "<",
-                CmpOp::Le => "<=",
-                CmpOp::Gt => ">",
-                CmpOp::Ge => ">=",
-            };
-            (format!("({} {} {})", a, op, b), either(fa, fb))
-        }
-        Expr::Logic { op, lhs, rhs } => {
-            let (a, fa) = lower(lhs, wires, next);
-            let (b, fb) = lower(rhs, wires, next);
-            let (symbol, reached) = match op {
-                LogicOp::And => ("&", a.clone()),
-                LogicOp::Or => ("|", format!("(!{})", a)),
-            };
-            let fb = fb.map(|fb| format!("({} & {})", reached, fb));
-            (format!("({} {} {})", a, symbol, b), either(fa, fb))
-        }
-        Expr::Not(e) => {
-            let (a, fa) = lower(e, wires, next);
-            (format!("(!{})", a), fa)
-        }
-        Expr::If { cond, yes, no } => {
-            let (c, fc) = lower(cond, wires, next);
-            let (y, fy) = lower(yes, wires, next);
-            let (n, fnn) = lower(no, wires, next);
-            // Only the selected arm can fault.
-            let arm = (fy.is_some() || fnn.is_some()).then(|| {
-                let or_zero = |f: Option<String>| f.unwrap_or_else(|| "1'b0".into());
-                format!("({} ? {} : {})", c, or_zero(fy), or_zero(fnn))
-            });
-            (format!("({} ? {} : {})", c, y, n), either(fc, arm))
-        }
-        Expr::Call {
-            function,
-            args,
-            ty,
-            faults,
-        } => {
-            let mut fault = None;
-            let mut ports = Vec::new();
-            for (name, arg) in args {
-                let (v, f) = lower(arg, wires, next);
-                fault = either(fault, f);
-                ports.push(format!(".in_{}({})", name, v));
+                );
+                // The exact result fits when both top bits agree.
+                let fault = format!("(t_{n}[64] ^ t_{n}[63])");
+                (format!("v_{n}"), either(either(fa, fb), Some(fault)))
             }
-            let n = *next;
-            *next += 1;
-            ports.push(format!(".out_result(r_{n})"));
-            let ty = logic(*ty).replace("logic", "wire");
-            let _ = writeln!(wires, "    {ty} r_{n};");
-            if *faults {
-                let _ = writeln!(wires, "    wire e_{n};");
-                ports.push(format!(".out_fault(e_{n})"));
-                fault = either(fault, Some(format!("e_{n}")));
+            Expr::Compare { op, lhs, rhs } => {
+                let (a, fa) = self.lower(lhs);
+                let (b, fb) = self.lower(rhs);
+                let op = match op {
+                    CmpOp::Eq => "==",
+                    CmpOp::Ne => "!=",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
+                };
+                (format!("({} {} {})", a, op, b), either(fa, fb))
             }
-            let ports = ports.join(", ");
-            let _ = writeln!(wires, "    ores_{function} u_{n}({ports});");
-            (format!("r_{n}"), fault)
+            Expr::Logic { op, lhs, rhs } => {
+                let (a, fa) = self.lower(lhs);
+                let (b, fb) = self.lower(rhs);
+                let (symbol, reached) = match op {
+                    LogicOp::And => ("&", a.clone()),
+                    LogicOp::Or => ("|", format!("(!{})", a)),
+                };
+                let fb = fb.map(|fb| format!("({} & {})", reached, fb));
+                (format!("({} {} {})", a, symbol, b), either(fa, fb))
+            }
+            Expr::Not(e) => {
+                let (a, fa) = self.lower(e);
+                (format!("(!{})", a), fa)
+            }
+            Expr::If { cond, yes, no } => {
+                let (c, fc) = self.lower(cond);
+                let (y, fy) = self.lower(yes);
+                let (n, fnn) = self.lower(no);
+                // Only the selected arm can fault.
+                let arm = (fy.is_some() || fnn.is_some()).then(|| {
+                    let or_zero = |f: Option<String>| f.unwrap_or_else(|| "1'b0".into());
+                    format!("({} ? {} : {})", c, or_zero(fy), or_zero(fnn))
+                });
+                (format!("({} ? {} : {})", c, y, n), either(fc, arm))
+            }
+            Expr::Call {
+                function,
+                args,
+                ty,
+                faults,
+            } => {
+                let mut fault = None;
+                let mut ports = Vec::new();
+                for (name, arg) in args {
+                    let (v, f) = self.lower(arg);
+                    fault = either(fault, f);
+                    ports.push(format!(".in_{}({})", name, v));
+                }
+                let n = self.next;
+                self.next += 1;
+                ports.push(format!(".out_result(r_{n})"));
+                let ty = logic(*ty).replace("logic", "wire");
+                let _ = writeln!(self.wires, "    {ty} r_{n};");
+                if *faults {
+                    let _ = writeln!(self.wires, "    wire e_{n};");
+                    ports.push(format!(".out_fault(e_{n})"));
+                    fault = either(fault, Some(format!("e_{n}")));
+                }
+                let ports = ports.join(", ");
+                let _ = writeln!(self.wires, "    ores_{function} u_{n}({ports});");
+                (format!("r_{n}"), fault)
+            }
         }
     }
 }

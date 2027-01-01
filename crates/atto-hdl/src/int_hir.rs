@@ -99,23 +99,37 @@ pub enum Expr {
         /// Whether the called function can fault.
         faults: bool,
     },
+    /// A variable bound by an enclosing [`Expr::Let`].
+    Local {
+        name: String,
+        ty: Ty,
+    },
+    /// Evaluate `value` once, then `body`. Names are never shadowed, but
+    /// separate scopes may reuse one.
+    Let {
+        name: String,
+        value: Box<Expr>,
+        body: Box<Expr>,
+    },
 }
 
 impl Expr {
     pub fn ty(&self) -> Ty {
         match self {
-            Expr::Input { ty, .. } => *ty,
+            Expr::Input { ty, .. } | Expr::Local { ty, .. } => *ty,
             Expr::Const(v) => v.ty(),
             Expr::Arith { .. } => Ty::Int,
             Expr::Compare { .. } | Expr::Logic { .. } | Expr::Not(_) => Ty::Bool,
             Expr::If { yes, .. } => yes.ty(),
             Expr::Call { ty, .. } => *ty,
+            Expr::Let { body, .. } => body.ty(),
         }
     }
 
     fn children(&self) -> Vec<&Expr> {
         match self {
-            Expr::Input { .. } | Expr::Const(_) => vec![],
+            Expr::Input { .. } | Expr::Const(_) | Expr::Local { .. } => vec![],
+            Expr::Let { value, body, .. } => vec![value, body],
             Expr::Not(e) => vec![e],
             Expr::If { cond, yes, no } => vec![cond, yes, no],
             Expr::Call { args, .. } => args.iter().map(|(_, e)| e).collect(),
@@ -134,10 +148,34 @@ impl Expr {
         1 + self.children().iter().map(|e| e.depth()).max().unwrap_or(0)
     }
 
+    /// The value of a closed expression: no inputs, runtime locals or calls.
+    pub(crate) fn constant(&self) -> Option<Result<Value, EvalError>> {
+        fn closed(e: &Expr) -> bool {
+            !matches!(
+                e,
+                Expr::Input { .. } | Expr::Local { .. } | Expr::Call { .. }
+            ) && e.children().into_iter().all(closed)
+        }
+        let empty = Library { functions: vec![] };
+        closed(self).then(|| {
+            empty.eval(
+                self,
+                Env {
+                    inputs: &[],
+                    local: None,
+                },
+            )
+        })
+    }
+
     /// Visit every call in this tree.
     pub(crate) fn for_each_call(&mut self, visit: &mut impl FnMut(&str, &mut bool)) {
         match self {
-            Expr::Input { .. } | Expr::Const(_) => {}
+            Expr::Input { .. } | Expr::Const(_) | Expr::Local { .. } => {}
+            Expr::Let { value, body, .. } => {
+                value.for_each_call(visit);
+                body.for_each_call(visit);
+            }
             Expr::Not(e) => e.for_each_call(visit),
             Expr::Arith { lhs, rhs, .. }
             | Expr::Compare { lhs, rhs, .. }
@@ -191,6 +229,33 @@ impl Function {
     }
 }
 
+/// Names in scope while evaluating one function.
+#[derive(Clone, Copy)]
+struct Env<'a> {
+    inputs: &'a [(&'a str, Value)],
+    local: Option<&'a Bound<'a>>,
+}
+
+struct Bound<'a> {
+    name: &'a str,
+    value: Value,
+    outer: Option<&'a Bound<'a>>,
+}
+
+impl Env<'_> {
+    fn get(&self, name: &str) -> Value {
+        let mut local = self.local;
+        while let Some(b) = local {
+            if b.name == name {
+                return b.value;
+            }
+            local = b.outer;
+        }
+        let input = self.inputs.iter().find(|(n, _)| *n == name);
+        input.expect("admitted name").1
+    }
+}
+
 /// The functions of one admitted file, in source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Library {
@@ -216,22 +281,37 @@ impl Library {
         if !types.eq(args.iter().map(|a| a.ty())) {
             return Err(EvalError::BadInput);
         }
-        self.eval(f, &f.body, args)
+        let names = f.params.iter().map(|p| p.name.as_str());
+        let inputs: Vec<(&str, Value)> = names.zip(args.iter().copied()).collect();
+        let env = Env {
+            inputs: &inputs,
+            local: None,
+        };
+        self.eval(&f.body, env)
     }
 
-    fn eval(&self, f: &Function, e: &Expr, args: &[Value]) -> Result<Value, EvalError> {
-        let int = |e: &Expr| match self.eval(f, e, args)? {
+    fn eval(&self, e: &Expr, env: Env) -> Result<Value, EvalError> {
+        let int = |e: &Expr| match self.eval(e, env)? {
             Value::Int(v) => Ok(v),
             Value::Bool(_) => unreachable!("admitted int operand"),
         };
-        let boolean = |e: &Expr| match self.eval(f, e, args)? {
+        let boolean = |e: &Expr| match self.eval(e, env)? {
             Value::Bool(v) => Ok(v),
             Value::Int(_) => unreachable!("admitted bool operand"),
         };
         Ok(match e {
-            Expr::Input { name, .. } => {
-                let i = f.params.iter().position(|p| &p.name == name);
-                args[i.expect("admitted input")]
+            Expr::Input { name, .. } | Expr::Local { name, .. } => env.get(name),
+            Expr::Let { name, value, body } => {
+                let local = Bound {
+                    name,
+                    value: self.eval(value, env)?,
+                    outer: env.local,
+                };
+                let env = Env {
+                    local: Some(&local),
+                    ..env
+                };
+                self.eval(body, env)?
             }
             Expr::Const(v) => *v,
             Expr::Arith { op, lhs, rhs } => {
@@ -259,7 +339,7 @@ impl Library {
             Expr::Not(e) => Value::Bool(!boolean(e)?),
             Expr::If { cond, yes, no } => {
                 let arm = if boolean(cond)? { yes } else { no };
-                self.eval(f, arm, args)?
+                self.eval(arm, env)?
             }
             Expr::Call {
                 function,
@@ -267,7 +347,7 @@ impl Library {
                 ..
             } => {
                 let values: Result<Vec<Value>, EvalError> =
-                    given.iter().map(|(_, e)| self.eval(f, e, args)).collect();
+                    given.iter().map(|(_, e)| self.eval(e, env)).collect();
                 self.call(self.function(function).expect("admitted call"), &values?)?
             }
         })

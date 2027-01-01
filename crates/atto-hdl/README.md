@@ -56,7 +56,12 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   Each call is one module instance. All arguments are evaluated, so a fault in
   an argument counts even if the callee ignores it. Recursion is an error, and
   a hierarchy is limited to 64 levels and 4,096 instances.
-* Not supported yet: local variables, imports, multiplication and division,
+* `val int x = e;`, `val x: int = e;` and `val x = e;` bind an immutable
+  variable to a runtime value, which is evaluated once, even if unused.
+  `const` (or a bare `int x = e;`) needs a compile-time value; calls do not
+  count as one yet. Shadowing is an error, and variables end with their block
+  or arm. Statements and arms nest or follow each other at most 64 deep.
+* Not supported yet: mutable variables, imports, multiplication and division,
   and clocked state.
 
 ## Evidence

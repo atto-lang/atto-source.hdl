@@ -302,6 +302,20 @@ fn int_profile_operators_are_proved_for_all_inputs() {
             "in_a[63] ? 64'd0 : (lt | eq) ? in_a : in_b",
             None,
         ),
+        // Sibling arms reuse a name for different variables.
+        (
+            "int",
+            "if c then val t = a + b; t else val t = a - b, t fi",
+            "in_c ? add : sub",
+            Some("in_c ? add_f : sub_f"),
+        ),
+        // An unused variable is still evaluated, but only in a selected arm.
+        (
+            "int",
+            "if c then val int unused = a + 1; b else a fi",
+            "in_c ? in_b : in_a",
+            Some("in_c & inc_f"),
+        ),
     ];
     // Unused by most cases, and present in all of them.
     let helpers = "
@@ -337,12 +351,19 @@ fn int_profile_operators_are_proved_for_all_inputs() {
             proofs += 1;
         }
         // Negative controls: a missing overflow check, a lost short circuit, a
-        // fault from an unselected arm and a misconnected argument.
+        // fault from an unselected arm, a misconnected argument, a confused
+        // variable and a dropped fault of an unused one.
         let mutation = match expr {
             "a + b" => Some(("t_0[64] ^ t_0[63]", "1'b0")),
             "c && a + 1 > b" => Some(("(in_c & (t_0", "(1'b1 & (t_0")),
             "c ? inc(a) : b" => Some(("(in_c ? e_", "(1'b1 ? e_")),
             "clamp(a, hi: b, lo = 0)" => Some((".in_hi(in_b)", ".in_hi(in_a)")),
+            "if c then val t = a + b; t else val t = a - b, t fi" => {
+                Some(("(in_c ? l_1 : l_3)", "(in_c ? l_1 : l_1)"))
+            }
+            "if c then val int unused = a + 1; b else a fi" => {
+                Some(("(in_c ? (t_0[64] ^ t_0[63])", "(in_c ? 1'b0"))
+            }
             _ => None,
         };
         if let Some((from, to)) = mutation {
@@ -352,6 +373,6 @@ fn int_profile_operators_are_proved_for_all_inputs() {
             check_against_gold(&gold, &wrong, "f", false, &dir.0);
         }
     }
-    assert_eq!(refuted, 4);
+    assert_eq!(refuted, 6);
     println!("INT_PROFILE_PASS: {proofs} proofs; {refuted} mutants refuted");
 }

@@ -399,3 +399,80 @@ fn call_hierarchies_are_bounded() {
     let source = format!("fnc f(int a): int {{ {nested} return 1; }}");
     assert_eq!(code(&source), "HDL_DEPTH");
 }
+
+#[test]
+fn local_variables_bind_values_once_in_scope() {
+    for (body, expected) in [
+        ("val int x = a + 1; return x + x;", 12),
+        ("val x: int = a + 1; return x + x;", 12),
+        ("val x = a + 1; val y = x + x; return y - x;", 6),
+        ("const int k = 2 + 1; return a + k;", 8),
+        ("int k = 2 + 1; return a + k;", 8),
+        ("const k: i64 = 4; const m = k + k; return a + m;", 13),
+        ("val bool big = a > 3; if big { return 1; } return 0;", 1),
+        // Sibling scopes may reuse a name, and so may later statements.
+        ("if a > 9 { val t = 1; return t; } val t = 2; return t;", 2),
+        (
+            "return if a > 9 then val t = 1; t else val t = 2, t + a fi;",
+            7,
+        ),
+        ("return (if a > 3 then val t = a; t else 0 fi) + a;", 10),
+    ] {
+        let source = format!("fnc f(int a): int {{ {body} }}");
+        assert_eq!(
+            eval(&source, &[Value::Int(5)]),
+            Ok(Value::Int(expected)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_variable_is_evaluated_even_if_unused() {
+    let source = "fnc f(int a, bool c): int { if c { val int x = a + 1; return 0; } return 1; }";
+    let run = |c| eval(source, &[Value::Int(i64::MAX), Value::Bool(c)]);
+    assert_eq!(run(true), Err(EvalError::Fault));
+    assert_eq!(run(false), Ok(Value::Int(1)));
+}
+
+#[test]
+fn ill_formed_local_variables_are_rejected() {
+    for (expected, body) in [
+        ("HDL_DUPLICATE", "val a = 1; return a;"),
+        ("HDL_DUPLICATE", "val x = 1; val x = 2; return x;"),
+        (
+            "HDL_DUPLICATE",
+            "val x = 1; if a > 0 { val x = 2; return x; } return x;",
+        ),
+        ("HDL_DUPLICATE", "val f = 1; return f;"),
+        ("HDL_UNBOUND", "val x = x; return x;"),
+        ("HDL_UNBOUND", "if a > 0 { val x = 1; return x; } return x;"),
+        (
+            "HDL_UNBOUND",
+            "return if a > 0 then val x = 1; x else x fi;",
+        ),
+        ("HDL_MISMATCH", "val bool x = a; return a;"),
+        ("HDL_MISMATCH", "val x: int = a > 0; return a;"),
+        ("HDL_CONSTANT_REQUIRED", "const int x = a; return x;"),
+        ("HDL_CONSTANT_REQUIRED", "int x = a + 1; return x;"),
+        (
+            "HDL_CONSTANT_REQUIRED",
+            "val y = 1; const int x = y; return x;",
+        ),
+        (
+            "HDL_CONSTANT_OVERFLOW",
+            "const int x = 9223372036854775807 + 1; return x;",
+        ),
+        ("HDL_MUTABLE_UNSUPPORTED", "let x = 1; return x;"),
+        ("HDL_MUTABLE_UNSUPPORTED", "const mut x = 1; return x;"),
+        ("HDL_SYNTAX", "val int x; return x;"),
+        ("HDL_SYNTAX", "val x = 1;"),
+        ("HDL_IDENT", "val then = 1; return 1;"),
+    ] {
+        let source = format!("fnc f(int a): int {{ {body} }}");
+        assert_eq!(code(&source), expected, "{body}");
+    }
+    let many: String = (0..100).map(|k| format!("val x{k} = a; ")).collect();
+    let source = format!("fnc f(int a): int {{ {many} return a; }}");
+    assert_eq!(code(&source), "HDL_DEPTH");
+}

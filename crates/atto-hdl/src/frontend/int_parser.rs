@@ -25,6 +25,12 @@ const KEYWORDS: &[&str] = &[
     "else",
     "fi",
     "do",
+    "val",
+    "const",
+    "let",
+    "var",
+    "mut",
+    "final",
     "int",
     "i64",
     "int64",
@@ -57,6 +63,14 @@ struct Parser<'a> {
     signatures: &'a [Signature],
     params: &'a [Param],
     nodes: usize,
+    /// Variables in scope, innermost last.
+    locals: Vec<(String, Binding)>,
+}
+
+enum Binding {
+    /// Known at compile time, so uses are replaced by the value.
+    Constant(Value),
+    Runtime(Ty),
 }
 
 impl<'a> Parser<'a> {
@@ -67,6 +81,7 @@ impl<'a> Parser<'a> {
             signatures: &[],
             params: &[],
             nodes: 0,
+            locals: Vec::new(),
         }
     }
 }
@@ -275,6 +290,12 @@ impl<'a> Parser<'a> {
         if d >= MAX_EXPR_DEPTH {
             return fail("HDL_DEPTH", t.at, "statement nesting limit");
         }
+        if self.is_declaration() {
+            let bound = self.declaration(d)?;
+            self.expect(";")?;
+            let body = self.block(d + 1)?;
+            return Ok(bind(bound, body));
+        }
         let prefixed = self.eat("do");
         if !prefixed && !self.is_conditional() {
             if !self.eat("^") {
@@ -288,11 +309,11 @@ impl<'a> Parser<'a> {
         let mut arms = Vec::new();
         let cond = self.head(d)?;
         if !prefixed && self.eat("{") {
-            arms.push((t.at, cond, self.block(d + 1)?));
+            arms.push((t.at, cond, self.scoped(d + 1, Self::block)?));
             self.expect("}")?;
             let last = if self.eat("else") {
                 self.expect("{")?;
-                let e = self.block(d + 1)?;
+                let e = self.scoped(d + 1, Self::block)?;
                 self.expect("}")?;
                 e
             } else {
@@ -308,12 +329,12 @@ impl<'a> Parser<'a> {
             p.expect("do")
         };
         open(self)?;
-        arms.push((t.at, cond, self.block(d + 1)?));
+        arms.push((t.at, cond, self.scoped(d + 1, Self::block)?));
         while self.is("elif") {
             let at = self.take().at;
             let cond = self.expression(d + 1)?;
             open(self)?;
-            arms.push((at, cond, self.block(d + 1)?));
+            arms.push((at, cond, self.scoped(d + 1, Self::block)?));
         }
         let has_else = self.eat("else");
         let last = if has_else {
@@ -322,7 +343,7 @@ impl<'a> Parser<'a> {
             if !prefixed && !nested {
                 self.eat("do");
             }
-            let e = self.block(d + 1)?;
+            let e = self.scoped(d + 1, Self::block)?;
             self.expect("fi")?;
             e
         } else {
@@ -330,6 +351,83 @@ impl<'a> Parser<'a> {
             self.block(d + 1)?
         };
         self.choose(arms, last)
+    }
+
+    /// Parse a block or arm whose variables end with it.
+    fn scoped(
+        &mut self,
+        d: usize,
+        parse: fn(&mut Self, usize) -> Result<Expr, Fail>,
+    ) -> Result<Expr, Fail> {
+        let outer = self.locals.len();
+        let e = parse(self, d);
+        self.locals.truncate(outer);
+        e
+    }
+
+    fn is_declaration(&self) -> bool {
+        let next = self.ts.get(self.i + 1).map_or("", |t| t.value.as_str());
+        match self.peek().value.as_str() {
+            "val" | "const" | "let" | "var" | "mut" | "final" => true,
+            "int" | "i64" | "int64" | "bool" => is_ident(next),
+            _ => false,
+        }
+    }
+
+    /// `val int x = e`, `val x: int = e` or `val x = e`, and the same with
+    /// `const`. A bare `int x = e` is a constant. Returns the runtime
+    /// variable to bind; a constant needs no hardware.
+    fn declaration(&mut self, d: usize) -> Result<Option<(String, Expr)>, Fail> {
+        let t = self.peek();
+        let constant = !self.is("val");
+        if self.eat("val") || self.eat("const") {
+            if self.is("mut") {
+                return self.mutable(self.peek().at);
+            }
+        } else if matches!(t.value.as_str(), "let" | "var" | "mut" | "final") {
+            return self.mutable(t.at);
+        }
+        let mut declared = None;
+        if !self.is(EOF) && matches!(self.peek().value.as_str(), "int" | "i64" | "int64" | "bool") {
+            declared = Some(self.ty()?);
+        }
+        let at = self.peek().at;
+        let name = self.ident()?;
+        if declared.is_none() && self.eat(":") {
+            declared = Some(self.ty()?);
+        }
+        let taken = self.params.iter().any(|p| p.name == name)
+            || self.locals.iter().any(|(n, _)| *n == name)
+            || self.signatures.iter().any(|f| f.name == name);
+        if taken {
+            let detail = format!("{} is already declared; shadowing is not allowed", name);
+            return fail("HDL_DUPLICATE", at, detail);
+        }
+        self.expect("=")?;
+        let value = self.expression(d + 1)?;
+        self.require(&value, declared.unwrap_or(value.ty()), at)?;
+        self.count_node(at)?;
+        if !constant {
+            let ty = value.ty();
+            self.locals.push((name.clone(), Binding::Runtime(ty)));
+            return Ok(Some((name, value)));
+        }
+        match value.constant() {
+            Some(Ok(v)) => {
+                self.locals.push((name, Binding::Constant(v)));
+                Ok(None)
+            }
+            Some(Err(_)) => fail("HDL_CONSTANT_OVERFLOW", at, "constant exceeds signed i64"),
+            None => {
+                let detail = "a constant needs a compile-time value; use val for a runtime one";
+                fail("HDL_CONSTANT_REQUIRED", at, detail)
+            }
+        }
+    }
+
+    fn mutable<T>(&self, at: usize) -> Result<T, Fail> {
+        let detail = "only immutable val and const variables are supported";
+        fail("HDL_MUTABLE_UNSUPPORTED", at, detail)
     }
 
     fn is_conditional(&self) -> bool {
@@ -388,7 +486,23 @@ impl<'a> Parser<'a> {
     }
 
     fn arm(&mut self, d: usize) -> Result<Expr, Fail> {
-        let e = self.expression(d + 1)?;
+        self.scoped(d + 1, Self::arm_body)
+    }
+
+    /// `val int x = 5; x + 3` or `val int x = 5, x + 3`.
+    fn arm_body(&mut self, d: usize) -> Result<Expr, Fail> {
+        if self.is_declaration() {
+            if d >= MAX_EXPR_DEPTH {
+                return fail("HDL_DEPTH", self.peek().at, "expression nesting limit");
+            }
+            let bound = self.declaration(d)?;
+            if !self.eat(",") {
+                self.expect(";")?;
+            }
+            let body = self.arm_body(d + 1)?;
+            return Ok(bind(bound, body));
+        }
+        let e = self.expression(d)?;
         self.eat(";");
         Ok(e)
     }
@@ -589,6 +703,15 @@ impl<'a> Parser<'a> {
         if self.is("(") {
             return self.call(t, d);
         }
+        if let Some((name, binding)) = self.locals.iter().find(|(n, _)| *n == t.value) {
+            return Ok(match binding {
+                Binding::Constant(v) => Expr::Const(*v),
+                Binding::Runtime(ty) => Expr::Local {
+                    name: name.clone(),
+                    ty: *ty,
+                },
+            });
+        }
         match self.params.iter().find(|p| p.name == t.value) {
             Some(p) => Ok(Expr::Input {
                 name: p.name.clone(),
@@ -692,4 +815,15 @@ fn spell(ty: Ty) -> &'static str {
 
 fn is_head(v: &str) -> bool {
     matches!(v, "if" | "ifnot" | "unless")
+}
+
+fn bind(variable: Option<(String, Expr)>, body: Expr) -> Expr {
+    match variable {
+        None => body,
+        Some((name, value)) => Expr::Let {
+            name,
+            value: Box::new(value),
+            body: Box::new(body),
+        },
+    }
 }
