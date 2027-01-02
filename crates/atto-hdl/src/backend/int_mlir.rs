@@ -610,6 +610,7 @@ impl<'a> Body<'a> {
                     ArithOp::Add => ("add", 1),
                     ArithOp::Sub => ("sub", 1),
                     ArithOp::Mul => ("mul", bits),
+                    ArithOp::Div | ArithOp::Rem => unreachable!("divided into steps"),
                 };
                 let wide = bits + extra;
                 let (a, b) = (self.extend(&a, *ty, extra), self.extend(&b, *ty, extra));

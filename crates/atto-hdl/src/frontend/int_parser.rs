@@ -70,6 +70,9 @@ const MAX_MAILBOX: usize = 64;
 const MAX_STAGES: usize = 16;
 const MAX_TURN_CYCLES: u32 = 1024;
 
+/// Where an operation is that takes several cycles, and which one it is.
+type Slow = (usize, ArithOp);
+
 /// `define class Add implements UnaryRequest<int> as val int amount; end`
 struct Message {
     name: String,
@@ -138,8 +141,8 @@ struct Parser<'a> {
     actor: Option<Scope<'a>>,
     /// The class that statements may emit, instead of returning a value.
     emits: Option<&'a Message>,
-    /// Position of the first multiplication too wide for one cycle.
-    wide: Cell<Option<usize>>,
+    /// The first operation that is too slow for one cycle.
+    slow: Cell<Option<Slow>>,
 }
 
 struct Scope<'a> {
@@ -219,7 +222,7 @@ impl<'a> Parser<'a> {
             locals: Vec::new(),
             actor: None,
             emits: None,
-            wide: Cell::new(None),
+            slow: Cell::new(None),
         }
     }
 }
@@ -287,7 +290,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
     }
     let mut functions = Vec::new();
     // Where each function first needs several cycles, by itself.
-    let mut wide = Vec::new();
+    let mut slow_parts = Vec::new();
     for f in &signatures {
         let mut p = Parser::at(ts, f.body);
         (p.signatures, p.params, p.returns) = (&signatures, &f.params, f.returns);
@@ -301,7 +304,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
         if body.depth() > MAX_EXPR_DEPTH {
             return fail("HDL_DEPTH", at, "constructed expression AST depth limit");
         }
-        wide.push(p.wide.get());
+        slow_parts.push(p.slow.get());
         functions.push(Function {
             needs_cycles: false, // set by `link`
             name: f.name.clone(),
@@ -309,7 +312,9 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
             body,
         });
     }
-    let sizes = link(&mut functions, &mut wide, |k| ts[signatures[k].body].at)?;
+    let sizes = link(&mut functions, &mut slow_parts, |k| {
+        ts[signatures[k].body].at
+    })?;
     let pipelines = connect(pipes, &headers)?;
     let mut actors = Vec::new();
     let mut called = vec![false; functions.len()];
@@ -325,7 +330,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
             Some(body) => {
                 let mut p = parser(body);
                 let turn = p.handler(&h, message)?;
-                slow |= p.wide.get().is_some();
+                slow |= p.slow.get().is_some();
                 (turn, p.nodes)
             }
             None => {
@@ -347,7 +352,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                 message: emits.fields.clone(),
                 body: p.emission(&h, message, emits, turn.ty())?,
             });
-            slow |= p.wide.get().is_some();
+            slow |= p.slow.get().is_some();
         }
         let bodies = || [Some(&turn), emission.as_ref().map(|e| &e.body)];
         if bodies()
@@ -364,7 +369,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                 let k = functions.iter().position(|f| f.name == name);
                 let k = k.expect("bound call");
                 *flag = functions[k].body.may_fault();
-                slow |= wide[k].is_some();
+                slow |= slow_parts[k].is_some();
                 called[k] = true;
                 instances += sizes[k] + 1;
             });
@@ -383,7 +388,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
             emission,
         };
         // A turn of one cycle needs no steps, and everything fits in it except
-        // wide multiplication.
+        // wide multiplication and division.
         if slow || actor.cycles > 1 {
             actor.steps = match steps::divide(&actor, &functions, actor.cycles) {
                 Ok(steps) => Some(steps),
@@ -417,12 +422,23 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
             }
         });
     }
-    if let Some(at) = (0..functions.len()).find_map(|k| wide[k].filter(|_| !called[k])) {
+    let mut uncalled = (0..functions.len()).filter(|&k| !called[k]);
+    if let Some((at, op)) = uncalled.find_map(|k| slow_parts[k]) {
+        let (code, what, instead) = match op {
+            ArithOp::Div | ArithOp::Rem => {
+                ("HDL_DIVIDE_CYCLES", "a division".to_string(), "divide")
+            }
+            _ => (
+                "HDL_MULTIPLY_WIDTH",
+                format!("a multiplication of more than {MAX_MULTIPLY_BITS} bits"),
+                "multiply",
+            ),
+        };
         let detail = format!(
-            "a multiplication of more than {MAX_MULTIPLY_BITS} bits takes several clock cycles; \
-             call this function from an actor with turn_cycles(n), or multiply constants"
+            "{what} takes several clock cycles; call this function from an actor with \
+             turn_cycles(n), or {instead} constants"
         );
-        return fail("HDL_MULTIPLY_WIDTH", at, detail);
+        return fail(code, at, detail);
     }
     Ok(Library {
         functions,
@@ -502,12 +518,12 @@ fn current(s: &StateField) -> Expr {
 }
 
 /// Reject recursion, bound the instance hierarchy, and record which calls can
-/// fault and which functions need several cycles, with the multiplication that is
-/// to blame in `wide`. Callees are finished before their callers. Returns the number of
+/// fault and which functions need several cycles, with the operation that is
+/// to blame in `slow`. Callees are finished before their callers. Returns the number of
 /// instances below each function.
 fn link(
     functions: &mut [Function],
-    wide: &mut [Option<usize>],
+    slow: &mut [Option<Slow>],
     at: impl Fn(usize) -> usize,
 ) -> Result<Vec<usize>, Fail> {
     let names: Vec<String> = functions.iter().map(|f| f.name.clone()).collect();
@@ -547,8 +563,8 @@ fn link(
         functions[k]
             .body
             .for_each_call(&mut |name, flag| *flag = faults[index(name)]);
-        wide[k] = callees[k].iter().fold(wide[k], |w, &c| w.or(wide[c]));
-        functions[k].needs_cycles = wide[k].is_some();
+        slow[k] = callees[k].iter().fold(slow[k], |s, &c| s.or(slow[c]));
+        functions[k].needs_cycles = slow[k].is_some();
     }
     Ok(done.into_iter().flatten().map(|(_, n)| n).collect())
 }
@@ -1743,6 +1759,9 @@ impl<'a> Parser<'a> {
         if let Some(e) = self.member(&t.value)? {
             return Ok(e);
         }
+        if t.value == "Integer" && self.is(".") {
+            return self.integer_operation(t.at, d);
+        }
         if self.is(".") {
             return fail(
                 "HDL_CALL_UNSUPPORTED",
@@ -1772,6 +1791,34 @@ impl<'a> Parser<'a> {
                 fail("HDL_UNBOUND", t.at, detail)
             }
         }
+    }
+
+    /// `Integer.div_trunc(a, b)` on any one integer type, or `Integer.rem(a, b)`
+    /// on `int`, as atto-spec `decisions/2026-12-31-sized-integer-division.md`
+    /// rules.
+    fn integer_operation(&mut self, at: usize, d: usize) -> Result<Expr, Fail> {
+        self.expect(".")?;
+        let op = match self.take().value.as_str() {
+            "div_trunc" => ArithOp::Div,
+            "rem" => ArithOp::Rem,
+            name => {
+                let detail = format!(
+                    "Integer.{name} is not supported yet; Integer.div_trunc and Integer.rem are"
+                );
+                return fail("HDL_CALL_UNSUPPORTED", at, detail);
+            }
+        };
+        self.expect("(")?;
+        let mut a = self.expression(d + 1)?;
+        self.expect(",")?;
+        let mut b = self.expression(d + 1)?;
+        self.eat(",");
+        self.expect(")")?;
+        if op == ArithOp::Rem {
+            self.coerce(&mut a, Ty::INT, at)?;
+            self.coerce(&mut b, Ty::INT, at)?;
+        }
+        self.arith(op, a, b, at)
     }
 
     /// `f(1, b: 2, c = 3)`: a positional prefix, then labels in any order.
@@ -1879,19 +1926,34 @@ impl<'a> Parser<'a> {
 
     /// Replace arithmetic on constants by its value, so a constant overflow is a
     /// compile error instead of a circuit that always faults. What is left
-    /// becomes hardware, so this also finds multiplications that are too wide
-    /// for one cycle.
+    /// becomes hardware, so this also finds what is too slow for one cycle.
     fn fold(&self, e: &mut Expr, at: usize) -> Result<(), Fail> {
         let Expr::Arith { op, ty, lhs, rhs } = e else {
             return Ok(());
         };
+        let slow = match op {
+            ArithOp::Add | ArithOp::Sub => false,
+            ArithOp::Mul => ty.bits > MAX_MULTIPLY_BITS,
+            ArithOp::Div | ArithOp::Rem => true,
+        };
+        if slow {
+            // A conditional on constants is a constant too, and needs no circuit.
+            for operand in [&mut *lhs, &mut *rhs] {
+                if let Some(Ok(v)) = operand.constant() {
+                    **operand = Expr::Const(v);
+                }
+            }
+        }
         if let (Expr::Const(Value::Int(_, a)), Expr::Const(Value::Int(_, b))) = (&**lhs, &**rhs) {
             match op.apply(*ty, *a, *b) {
                 Some(v) => *e = Expr::Const(Value::Int(*ty, v)),
+                None if *b == 0 && matches!(op, ArithOp::Div | ArithOp::Rem) => {
+                    return fail("HDL_DIVIDE_BY_ZERO", at, "division by zero");
+                }
                 None => return fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
             }
-        } else if *op == ArithOp::Mul && ty.bits > MAX_MULTIPLY_BITS {
-            self.wide.set(self.wide.get().or(Some(at)));
+        } else if slow {
+            self.slow.set(self.slow.get().or(Some((at, *op))));
         }
         Ok(())
     }

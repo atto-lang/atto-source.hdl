@@ -96,6 +96,11 @@ pub enum ArithOp {
     Sub,
     /// On types wider than [`MAX_MULTIPLY_BITS`], only in turns of several cycles.
     Mul,
+    /// `Integer.div_trunc`, which rounds toward zero. Only in turns of several
+    /// cycles. A zero divisor is a fault.
+    Div,
+    /// `Integer.rem`, with the sign of the dividend. Otherwise like `Div`.
+    Rem,
 }
 
 impl ArithOp {
@@ -106,6 +111,8 @@ impl ArithOp {
             ArithOp::Sub => a - b,
             // Two `u64` values can have a product beyond even `i128`.
             ArithOp::Mul => a.checked_mul(b)?,
+            ArithOp::Div => a.checked_div(b)?,
+            ArithOp::Rem => a.checked_rem(b)?,
         };
         ty.contains(exact).then_some(exact)
     }

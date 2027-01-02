@@ -587,6 +587,7 @@ impl Body {
                     ArithOp::Add => ("+", bits),
                     ArithOp::Sub => ("-", bits),
                     ArithOp::Mul => ("*", 2 * bits - 1),
+                    ArithOp::Div | ArithOp::Rem => unreachable!("divided into steps"),
                 };
                 let sign = if ty.signed { "signed " } else { "" };
                 let _ = write!(
