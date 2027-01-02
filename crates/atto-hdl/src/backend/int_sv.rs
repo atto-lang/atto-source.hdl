@@ -3,7 +3,7 @@
 //! pipeline that connects its actors.
 
 use crate::int_hir::{
-    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
+    Actor, ArithOp, CmpOp, Expr, Fit, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
     Value,
 };
 use crate::steps::{Op, Steps};
@@ -629,6 +629,36 @@ impl Body {
                 };
                 let fb = fb.map(|fb| format!("({} & {})", reached, fb));
                 (format!("({} {} {})", a, symbol, b), either(fa, fb))
+            }
+            Expr::Convert { ty, value } => {
+                let (a, fa) = self.lower(value);
+                let from = value.int_ty();
+                let n = self.next;
+                self.next += 1;
+                let sign = |ty: IntTy| if ty.signed { "signed " } else { "" };
+                let (top, high) = (from.bits - 1, ty.bits - 1);
+                // A wider wire repeats the sign of a signed value.
+                let part = if high < top {
+                    format!("[{high}:0]")
+                } else {
+                    String::new()
+                };
+                let _ = write!(
+                    self.wires,
+                    "    wire {}[{top}:0] t_{n} = {a};\n    wire {}[{high}:0] v_{n} = t_{n}{part};\n",
+                    sign(from),
+                    sign(*ty)
+                );
+                let fault = match from.fit(*ty) {
+                    Fit::Always => None,
+                    Fit::ZeroFrom(low) if low == top => Some(format!("t_{n}[{top}]")),
+                    Fit::ZeroFrom(low) => Some(format!("(|t_{n}[{top}:{low}])")),
+                    Fit::SignFrom(low) => Some(format!(
+                        "(t_{n}[{top}:{low}] != {{{}{{t_{n}[{top}]}}}})",
+                        from.bits - low
+                    )),
+                };
+                (format!("v_{n}"), either(fa, fault))
             }
             Expr::Not(e) => {
                 let (a, fa) = self.lower(e);

@@ -331,6 +331,10 @@ fn divided_turns_match_the_evaluator() {
         ("i32", "clamp(area(a, b), top: 1000) + area(a, h: 2)"),
         ("i8", "if a >= b and a * b <= 100 then -a else a + b * 2 fi"),
         ("u16", "(a != b ? a * b : 3) * (b - 1)"),
+        ("i32", "((a as int) * (b as int) - (s.last as int)) as i32"),
+        ("u8", "((a as i16) - (b as i16)) as u8"),
+        ("int", "((a as i32) as u16) as int"),
+        ("u64", "((a as int) - (b as int)) as u64"),
         ("i8", "Integer.div_trunc(a, b) - s.last"),
         (
             "u8",

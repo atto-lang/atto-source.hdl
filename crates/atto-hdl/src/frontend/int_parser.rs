@@ -1637,9 +1637,13 @@ impl<'a> Parser<'a> {
         Ok(a)
     }
 
-    /// Comparisons do not chain: `a < b < c` is a syntax error.
+    /// Comparisons do not chain: `a < b < c` is a syntax error. `as` has the same
+    /// precedence, so `a + b as i8` converts the sum.
     fn comparison(&mut self, d: usize) -> Result<Expr, Fail> {
         let mut a = self.additive(d)?;
+        while self.is("as") {
+            a = self.conversion(a)?;
+        }
         let op = match self.peek().value.as_str() {
             "==" => CmpOp::Eq,
             "!=" => CmpOp::Ne,
@@ -1651,6 +1655,11 @@ impl<'a> Parser<'a> {
         };
         let at = self.take().at;
         let mut b = self.additive(d)?;
+        if self.is("as") {
+            let detail = "`as` here converts the whole comparison; write parentheses around \
+                          the value to convert";
+            return fail("HDL_MISMATCH", self.peek().at, detail);
+        }
         self.unify(&mut a, &mut b, at)?;
         self.adapt(&mut a, Ty::INT, at)?;
         self.adapt(&mut b, Ty::INT, at)?;
@@ -1664,6 +1673,35 @@ impl<'a> Parser<'a> {
             lhs: Box::new(a),
             rhs: Box::new(b),
         })
+    }
+
+    /// The rest of `value as i32`, as atto-spec
+    /// `decisions/2027-01-01-integer-conversions.md` rules.
+    fn conversion(&mut self, mut value: Expr) -> Result<Expr, Fail> {
+        let at = self.take().at;
+        if self.is("?") {
+            let detail = "`as?` gives an Option, which is not supported yet; `as` faults if the \
+                          value does not fit";
+            return fail("HDL_CONVERSION_UNSUPPORTED", at, detail);
+        }
+        let target = self.ty()?;
+        let Ty::Int(ty) = target else {
+            let detail = "`as` converts only between integer types";
+            return fail("HDL_CONVERSION_UNSUPPORTED", at, detail);
+        };
+        // A literal takes the type it is given.
+        self.adapt(&mut value, target, at)?;
+        self.integer(&value, at)?;
+        self.count_node(at)?;
+        match value {
+            _ if value.ty() == target => Ok(value),
+            Expr::Const(Value::Int(_, v)) if ty.contains(v) => Ok(Expr::Const(Value::Int(ty, v))),
+            Expr::Const(_) => fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
+            value => Ok(Expr::Convert {
+                ty,
+                value: Box::new(value),
+            }),
+        }
     }
 
     fn additive(&mut self, d: usize) -> Result<Expr, Fail> {
