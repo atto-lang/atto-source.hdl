@@ -5,7 +5,7 @@ import {compileSource, parseHardwareSource, HardwareSourceError} from '../src/co
 // RTL has no actor scheduler, typed state loan CFG, or mutable aliasing
 // analysis. Unsupported Atto actor syntax MUST fail before SystemVerilog.
 const denied = [
-  'define actor Meter as let int counter = 0; end',
+  'define actor Meter as state { let int counter = 0; } end',
   'fnc f(u8 a): u8 { this.handle_state(critical-write |s| -> { s.counter = a; }); return a; }',
   'fnc f(u8 a): u8 { critical-read |s| -> { s.counter; }; return a; }',
   'fnc f(u8 a): u8 { return a + borrow! mut a; }',
