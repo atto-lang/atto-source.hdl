@@ -3,7 +3,7 @@
 // A guest must terminate on overflow, never emit repeated panic receipts,
 // and must not terminate an unrelated actor instance.
 define actor Counter receives int as
-  let int total = 0;
+  state { let int total = 0; }
   receive(ActorMail<int> mail): void {
     self.total = self.total + mail.value;
     stdio.println(self.total);

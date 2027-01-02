@@ -25,7 +25,7 @@ const scenarios=[
 ];
 
 test('Theater/Director/Ensemble source cannot become accidental combinational RTL',()=>{
-  assert.equal(fixtureSha,'8a981a3545e0307387af83b0fc306c012d52f831');
+  assert.equal(fixtureSha,'3c0aa8199a27e8b8423b8f8d434549eb515f3ba3');
   for(const source of scenarios) {
     assert.throws(()=>compileSource(source),
       e=>e instanceof HardwareSourceError && e.code===(source.startsWith('define actor') || source===sharedGuest?'HDL_ACTOR_MEMORY_UNSUPPORTED':'HDL_ACTOR_UNSUPPORTED'),source);
