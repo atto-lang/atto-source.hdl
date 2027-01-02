@@ -19,7 +19,7 @@ test('inert nested comments and longer names preserve scalar RTL',()=>{
 
 // Exact shared dynamic source targets: unsupported-profile admission only.
 test('exact dynamic counted sources fail closed before RTL publication',()=>{
-  const fixtures=[{"name":"counted-dynamic","sha":"7c9ea9270d766612de0d502147e0df31b0dc3454"},{"name":"counted-dynamic-zero","sha":"4707b13d3daebe05ced967418ba120cf801e2d8c"},{"name":"reject-counted-dynamic-bool","sha":"36cd372a5385e34f2e3bd8dd936e4e0491052633"},{"name":"reject-counted-dynamic-unknown","sha":"0e61da7a98987ed5a182148538b35b8a890abf26"}];
+  const fixtures=[{"name":"counted-dynamic","sha":"5876825f9e29e005633eddae993b5a7ef9b9c70d"},{"name":"counted-dynamic-zero","sha":"4707b13d3daebe05ced967418ba120cf801e2d8c"},{"name":"reject-counted-dynamic-bool","sha":"36cd372a5385e34f2e3bd8dd936e4e0491052633"},{"name":"reject-counted-dynamic-unknown","sha":"0e61da7a98987ed5a182148538b35b8a890abf26"}];
   for(const f of fixtures){
     const raw=readFileSync(new URL('./fixtures/select-source-v2/'+f.name+'.atto',import.meta.url));
     assert.equal(createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex'),f.sha);
