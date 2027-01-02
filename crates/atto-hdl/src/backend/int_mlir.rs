@@ -4,7 +4,7 @@
 
 use super::int_sv::{count_width, emitted, slot, stages, step_width, SlotField};
 use crate::int_hir::{
-    Actor, ArithOp, CmpOp, Expr, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
+    Actor, ArithOp, CmpOp, Expr, Fit, Function, IntTy, Library, LogicOp, Param, Pipeline, Turn, Ty,
     Value,
 };
 use crate::steps::{Op, Steps};
@@ -669,6 +669,38 @@ impl<'a> Body<'a> {
                 };
                 let v = self.op(format!("comb.{} {}, {} : i1", op, a, b));
                 (v, self.either(fa, fb))
+            }
+            Expr::Convert { ty, value } => {
+                let (a, fa) = self.value(value);
+                let from = value.int_ty();
+                let bits = from.bits;
+                let v = match ty.bits {
+                    to if to < bits => {
+                        self.op(format!("comb.extract {a} from 0 : (i{bits}) -> i{to}"))
+                    }
+                    to if to > bits => self.extend(&a, from, to - bits),
+                    _ => a.clone(),
+                };
+                let (low, sign) = match from.fit(*ty) {
+                    Fit::Always => return (v, fa),
+                    Fit::ZeroFrom(low) => (low, false),
+                    Fit::SignFrom(low) => (low, true),
+                };
+                let width = bits - low;
+                let mut fault = self.op(format!(
+                    "comb.extract {a} from {low} : (i{bits}) -> i{width}"
+                ));
+                if sign {
+                    let top = bits - 1;
+                    let sign = self.op(format!("comb.extract {a} from {top} : (i{bits}) -> i1"));
+                    let sign = self.repeat(sign, width);
+                    fault = self.op(format!("comb.xor {fault}, {sign} : i{width}"));
+                }
+                if width > 1 {
+                    let none = self.op(format!("hw.constant 0 : i{width}"));
+                    fault = self.op(format!("comb.icmp ne {fault}, {none} : i{width}"));
+                }
+                (v, self.either(fa, Some(fault)))
             }
             Expr::Not(e) => {
                 let (a, fa) = self.value(e);

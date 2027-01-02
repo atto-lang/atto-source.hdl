@@ -406,6 +406,90 @@ fn int_profile_operators_are_proved_for_all_inputs() {
     println!("INT_PROFILE_PASS: {proofs} proofs; {refuted} mutants refuted");
 }
 
+/// `as` between every two integer types, against the range of the target.
+#[test]
+#[ignore = "needs circt-opt and yosys"]
+fn conversions_are_proved_for_all_inputs() {
+    let dir = TempDir::new("conversions");
+    let (mut proofs, mut refuted) = (0, 0);
+    let types: Vec<(bool, u32)> = [8, 16, 32, 64]
+        .into_iter()
+        .flat_map(|bits| [(true, bits), (false, bits)])
+        .collect();
+    let name = |(signed, bits): (bool, u32)| format!("{}{bits}", if signed { "i" } else { "u" });
+    for &from in &types {
+        for &to in types.iter().filter(|&&to| to != from) {
+            let (top, high) = (from.1 - 1, to.1 - 1);
+            let limits = |(signed, bits): (bool, u32)| {
+                let max = (1i128 << (bits - u32::from(signed))) - 1;
+                (if signed { max + 1 } else { 0 }, max)
+            };
+            // The lowest value is written as its distance below zero.
+            let ((below, max), (from_below, from_max)) = (limits(to), limits(from));
+            let fails = from_below > below || from_max > max;
+            let port = if fails { ", output out_fault" } else { "" };
+            let fault = if fails { "assign" } else { "wire" };
+            let sign = if from.0 {
+                format!("in_a[{top}]")
+            } else {
+                "1'b0".into()
+            };
+            // Wide enough for every value of every type.
+            let gold = format!(
+                "module gold(input [{top}:0] in_a, output [{high}:0] out_result{port});
+                 wire signed [65:0] exact = {{{{{}{{{sign}}}}}, in_a}};
+                 {fault} out_fault = exact > 66'sd{max} || exact < -66'sd{below};
+                 assign out_result = out_fault ? 0 : exact[{high}:0];
+                 endmodule\n",
+                66 - from.1,
+            );
+            let source = format!(
+                "fnc f({} a): {1} {{ return a as {1}; }}",
+                name(from),
+                name(to)
+            );
+            let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
+            let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
+            for design in [&ours, &circt] {
+                check_against_gold(&gold, design, "f", true, &dir.0);
+                proofs += 1;
+            }
+            // Negative controls.
+            let wrong = if !fails {
+                // Widen as if the source had the other sign.
+                let (signed, unsigned) = (
+                    format!("wire signed [{top}:0] t_0"),
+                    format!("wire [{top}:0] t_0"),
+                );
+                match from.0 {
+                    true => ours.replace(&signed, &unsigned),
+                    false => ours.replace(&unsigned, &signed),
+                }
+            } else if from.0 && to.0 {
+                // Every negative number would fail.
+                ours.replace(&format!("{{t_0[{top}]}}"), "{1'b0}")
+            } else {
+                // The lowest bit that matters is not checked.
+                let low = if from.0 {
+                    to.1.min(top)
+                } else {
+                    to.1 - u32::from(to.0)
+                };
+                if low == top {
+                    ours.replace(&format!("= t_0[{top}];"), "= 1'b0;")
+                } else {
+                    ours.replace(&format!("[{top}:{low}])"), &format!("[{top}:{}])", low + 1))
+                }
+            };
+            assert_ne!(ours, wrong, "{ours}");
+            check_against_gold(&gold, &wrong, "f", false, &dir.0);
+            refuted += 1;
+        }
+    }
+    assert_eq!((proofs, refuted), (112, 56));
+    println!("CONVERSION_PASS: {proofs} proofs; {refuted} mutants refuted");
+}
+
 /// The operators again, for every other width and sign.
 #[test]
 #[ignore = "needs circt-opt and yosys"]

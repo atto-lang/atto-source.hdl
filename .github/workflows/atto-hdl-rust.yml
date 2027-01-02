@@ -110,6 +110,7 @@ jobs:
           grep -F 'CORE_TYPES_RTL_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'INT_PROFILE_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'SIZED_INTEGER_PASS:' "$RUNNER_TEMP/circt.log"
+          grep -F 'CONVERSION_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'CLOCKED_ACTOR_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'TURN_CYCLES_PASS:' "$RUNNER_TEMP/circt.log"
           grep -F 'DIVIDED_TURN_PASS:' "$RUNNER_TEMP/circt.log"

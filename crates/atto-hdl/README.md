@@ -60,10 +60,14 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
 * The longer spellings `int8` to `int64`, `uint8` to `uint64` and `boolean` name
   the same types.
 * Each integer type has its own range, and a result outside it is a fault.
-  Types do not mix: both operands must have the same type, and there is no
-  conversion yet. A literal takes the type its context needs and must fit it,
+  Types do not mix: both operands must have the same type. A literal takes the type its context needs and must fit it,
   as must every step of arithmetic on literals: `300 - 100` is not a `u8`.
   Without such a context, as in `val x = 1`, a literal is an `int`.
+* `a as i32` converts between two integer types, and is always written, as atto-spec
+  `decisions/2027-01-01-integer-conversions.md` rules. A value that does not fit is a
+  fault, and for a constant a compile error. Widening can never fail and adds no
+  fault output. `as` binds like a comparison: `a + b as int` converts the sum, and
+  `(a as int) + b` only `a`. `as?` is rejected, because there is no `Option` yet.
 * `&&`/`and` and `||`/`or` short-circuit: a fault on the right counts only if
   the right side is reached.
 * `==` and `!=` compare two values of the same type; `<`, `<=`, `>` and `>=`

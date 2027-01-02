@@ -1,8 +1,8 @@
 //! Typed IR for the `int` profile: files of functions over `int` and `bool`.
 //!
 //! Integers have a fixed width and range: `int` is signed 64-bit, and `i8` to
-//! `i32` and `u8` to `u64` are types of their own. `bool` is one bit. No type
-//! converts to another. As in [`crate::hir`], only a front end in this crate
+//! `i32` and `u8` to `u64` are types of their own. `bool` is one bit. Integer
+//! types convert only where the program says so. As in [`crate::hir`], only a front end in this crate
 //! can build a [`Library`], so back ends never see an unchecked program.
 
 pub use crate::hir::EvalError;
@@ -42,6 +42,29 @@ impl IntTy {
     pub fn contains(self, v: i128) -> bool {
         (self.min()..=self.max()).contains(&v)
     }
+    /// Which bits of a value of type `self` decide whether it fits in `to`.
+    pub(crate) fn fit(self, to: IntTy) -> Fit {
+        if to.contains(self.min()) && to.contains(self.max()) {
+            return Fit::Always;
+        }
+        match (self.signed, to.signed) {
+            (true, true) => Fit::SignFrom(to.bits - 1),
+            // A negative value has its highest bit set.
+            (true, false) => Fit::ZeroFrom(to.bits.min(self.bits - 1)),
+            (false, true) => Fit::ZeroFrom(to.bits - 1),
+            (false, false) => Fit::ZeroFrom(to.bits),
+        }
+    }
+}
+
+/// When a value fits in another integer type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fit {
+    Always,
+    /// If all bits from this one up are zero.
+    ZeroFrom(u32),
+    /// If all bits from this one up equal the sign.
+    SignFrom(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +171,12 @@ pub enum Expr {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
+    /// `value as ty`, from one integer type to another. A value that does not fit
+    /// is a fault.
+    Convert {
+        ty: IntTy,
+        value: Box<Expr>,
+    },
     /// Both operands have the same type, and orderings are on integers only.
     Compare {
         op: CmpOp,
@@ -194,7 +223,7 @@ impl Expr {
         match self {
             Expr::Input { ty, .. } | Expr::Local { ty, .. } => *ty,
             Expr::Const(v) => v.ty(),
-            Expr::Arith { ty, .. } => Ty::Int(*ty),
+            Expr::Arith { ty, .. } | Expr::Convert { ty, .. } => Ty::Int(*ty),
             Expr::Compare { .. } | Expr::Logic { .. } | Expr::Not(_) => Ty::Bool,
             Expr::If { yes, .. } => yes.ty(),
             Expr::Call { ty, .. } => *ty,
@@ -202,11 +231,19 @@ impl Expr {
         }
     }
 
+    /// The type of an expression that is known to be an integer.
+    pub(crate) fn int_ty(&self) -> IntTy {
+        match self.ty() {
+            Ty::Int(ty) => ty,
+            Ty::Bool => unreachable!("the front end checked the types"),
+        }
+    }
+
     fn children(&self) -> Vec<&Expr> {
         match self {
             Expr::Input { .. } | Expr::Const(_) | Expr::Local { .. } => vec![],
             Expr::Let { value, body, .. } => vec![value, body],
-            Expr::Not(e) => vec![e],
+            Expr::Not(e) | Expr::Convert { value: e, .. } => vec![e],
             Expr::If { cond, yes, no } => vec![cond, yes, no],
             Expr::Call { args, .. } => args.iter().map(|(_, e)| e).collect(),
             Expr::Arith { lhs, rhs, .. }
@@ -216,8 +253,12 @@ impl Expr {
     }
 
     pub fn may_fault(&self) -> bool {
-        matches!(self, Expr::Arith { .. } | Expr::Call { faults: true, .. })
-            || self.children().iter().any(|e| e.may_fault())
+        let here = match self {
+            Expr::Arith { .. } | Expr::Call { faults: true, .. } => true,
+            Expr::Convert { ty, value } => value.int_ty().fit(*ty) != Fit::Always,
+            _ => false,
+        };
+        here || self.children().iter().any(|e| e.may_fault())
     }
 
     pub(crate) fn depth(&self) -> usize {
@@ -256,7 +297,7 @@ impl Expr {
                 value.for_each_call(visit);
                 body.for_each_call(visit);
             }
-            Expr::Not(e) => e.for_each_call(visit),
+            Expr::Not(e) | Expr::Convert { value: e, .. } => e.for_each_call(visit),
             Expr::Arith { lhs, rhs, .. }
             | Expr::Compare { lhs, rhs, .. }
             | Expr::Logic { lhs, rhs, .. } => {
@@ -682,6 +723,13 @@ impl Library {
                 LogicOp::Or => boolean(lhs)? || boolean(rhs)?,
             }),
             Expr::Not(e) => Value::Bool(!boolean(e)?),
+            Expr::Convert { ty, value } => {
+                let v = int(value)?;
+                if !ty.contains(v) {
+                    return Err(EvalError::Fault);
+                }
+                Value::Int(*ty, v)
+            }
             Expr::If { cond, yes, no } => {
                 let arm = if boolean(cond)? { yes } else { no };
                 self.eval(arm, env)?

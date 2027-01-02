@@ -8,7 +8,7 @@
 //! on every clock edge, and holds its final value once its step is over.
 
 use crate::int_hir::{
-    Actor, ArithOp, CmpOp, EvalError, Expr, Function, IntTy, LogicOp, Turn, Ty, Value,
+    Actor, ArithOp, CmpOp, EvalError, Expr, Fit, Function, IntTy, LogicOp, Turn, Ty, Value,
     MAX_MULTIPLY_BITS,
 };
 use std::collections::HashMap;
@@ -602,6 +602,34 @@ impl<'a> Builder<'a> {
                     LogicOp::Or => (self.push(Op::Or(a, b), 1), self.selected(a, None, fb)),
                 };
                 (v, self.either(fa, fb))
+            }
+            Expr::Convert { ty, value } => {
+                let from = value.int_ty();
+                let (v, fault) = self.value(value, inputs, locals)?;
+                let wrong = match from.fit(*ty) {
+                    Fit::Always => None,
+                    Fit::ZeroFrom(low) => {
+                        let width = from.bits - low;
+                        let zero = self.constant(0, width);
+                        Some((self.extract(v, low, width), zero))
+                    }
+                    Fit::SignFrom(low) => {
+                        let width = from.bits - low;
+                        let sign = self.extract(v, from.bits - 1, 1);
+                        let signs = self.extend(sign, true, width);
+                        Some((self.extract(v, low, width), signs))
+                    }
+                };
+                let wrong = wrong.map(|(high, expected)| {
+                    let same = self.push(Op::Eq(high, expected), 1);
+                    self.push(Op::Not(same), 1)
+                });
+                let v = if ty.bits < from.bits {
+                    self.extract(v, 0, ty.bits)
+                } else {
+                    self.extend(v, from.signed, ty.bits)
+                };
+                (v, self.either(fault, wrong))
             }
             Expr::Not(e) => {
                 let (v, fault) = self.value(e, inputs, locals)?;

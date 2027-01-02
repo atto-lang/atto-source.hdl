@@ -283,6 +283,129 @@ fn integer_types_do_not_mix() {
     }
 }
 
+/// Every pair of types, at every edge of both ranges.
+#[test]
+fn a_conversion_faults_exactly_when_the_value_does_not_fit() {
+    let types: Vec<IntTy> = [8, 16, 32, 64]
+        .into_iter()
+        .flat_map(|bits| [IntTy::signed(bits), IntTy::unsigned(bits)])
+        .collect();
+    let name = |ty: IntTy| format!("{}{}", if ty.signed { "i" } else { "u" }, ty.bits);
+    let edges: Vec<i128> = types
+        .iter()
+        .flat_map(|ty| [ty.min() - 1, ty.min(), -1, 0, 1, ty.max(), ty.max() + 1])
+        .collect();
+    let (mut fits, mut faults) = (0, 0);
+    for &from in &types {
+        for &to in &types {
+            let body = format!("return a as {};", name(to));
+            let source = format!("fnc f({} a): {} {{ {body} }}", name(from), name(to));
+            let hardware = compile_int(&source, Emit::SystemVerilog).unwrap();
+            // Only a conversion that can fail needs the port.
+            let always = from.min() >= to.min() && from.max() <= to.max();
+            assert_eq!(
+                hardware.contains("output logic out_fault"),
+                !always,
+                "{source}"
+            );
+            for &v in edges
+                .iter()
+                .filter(|&&v| v >= from.min() && v <= from.max())
+            {
+                let expected = if v >= to.min() && v <= to.max() {
+                    fits += 1;
+                    Ok(Value::Int(to, v))
+                } else {
+                    faults += 1;
+                    Err(EvalError::Fault)
+                };
+                assert_eq!(
+                    eval(&source, &[Value::Int(from, v)]),
+                    expected,
+                    "{source} {v}"
+                );
+            }
+        }
+    }
+    assert!(fits > 500 && faults > 300, "{fits} {faults}");
+}
+
+/// atto-spec `decisions/2027-01-01-integer-conversions.md`.
+#[test]
+fn conversions_are_written() {
+    let source = |body: &str| {
+        format!(
+            "fnc id(u16 x): u16 {{ return x; }} \
+             fnc f(u8 a, i32 b, int n, bool c): int {{ {body} }}"
+        )
+    };
+    let args = [
+        Value::Int(IntTy::unsigned(8), 200),
+        Value::Int(IntTy::signed(32), -7),
+        Value::int(1000),
+        Value::Bool(true),
+    ];
+    for (body, expected) in [
+        ("return b as int;", Some(-7)),
+        ("return (a as int) + n;", Some(1200)),
+        // `as` binds like a comparison: this converts the sum.
+        ("return a + 55 as int;", Some(255)),
+        ("return a + 56 as int;", None),
+        ("return (a as int) + 56;", Some(256)),
+        ("return a as int < n ? 1 : 2;", Some(1)),
+        ("return (b < (n as i32)) ? 1 : 2;", Some(1)),
+        ("return a as i16 as int;", Some(200)),
+        ("return a as i8 as int;", None),
+        ("return id(a as u16) as int;", Some(200)),
+        ("return b as u8 as int;", None),
+        ("return -b as u8 as int;", Some(7)),
+        // Only the arm that is chosen can fail.
+        ("return (c ? 5 : n as u8 as int);", Some(5)),
+        ("return (c ? n as u8 as int : 5);", None),
+        // The same type, and literals, which take the type.
+        ("return n as int64;", Some(1000)),
+        ("return 7 as u8 as int;", Some(7)),
+        ("return -128 as i8 as int;", Some(-128)),
+        ("return (c ? 1 : 2) as u8 as int;", Some(1)),
+        (
+            "const int k = 9; val u8 x = k as u8; return x as int;",
+            Some(9),
+        ),
+        (
+            "const u8 k = (true ? 9 as int : 300) as u8; return k as int;",
+            Some(9),
+        ),
+    ] {
+        let expected = expected.map(Value::int).ok_or(EvalError::Fault);
+        assert_eq!(eval(&source(body), &args), expected, "{body}");
+    }
+    for (expected, body) in [
+        // Without `as`, whether or not the value fits.
+        ("HDL_MISMATCH", "return a + n;"),
+        ("HDL_MISMATCH", "return n == b ? 1 : 2;"),
+        ("HDL_MISMATCH", "val i32 x = n; return 1;"),
+        ("HDL_MISMATCH", "const int k = 9; val u8 x = k; return 1;"),
+        ("HDL_MISMATCH", "return id(a) as int;"),
+        ("HDL_RETURN_TYPE", "return b;"),
+        ("HDL_LITERAL_RANGE", "return 256 as u8 as int;"),
+        ("HDL_LITERAL_RANGE", "return -1 as u8 as int;"),
+        ("HDL_LITERAL_RANGE", "return 3000000000 as i32 as int;"),
+        (
+            "HDL_CONSTANT_OVERFLOW",
+            "const int k = 300; return k as u8 as int;",
+        ),
+        ("HDL_CONVERSION_UNSUPPORTED", "return n as? i32;"),
+        ("HDL_CONVERSION_UNSUPPORTED", "return n as bool ? 1 : 2;"),
+        ("HDL_MISMATCH", "return c as int;"),
+        ("HDL_MISMATCH", "return n < b as int ? 1 : 2;"),
+        ("HDL_SYNTAX", "return a as int + n;"),
+        ("HDL_TYPE", "return n as double;"),
+        ("HDL_TYPE", "return n as;"),
+    ] {
+        assert_eq!(code(&source(body)), expected, "{body}");
+    }
+}
+
 /// The width limit is on hardware, not on arithmetic the compiler does itself.
 #[test]
 fn wide_multiplication_needs_constants() {
