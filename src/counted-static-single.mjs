@@ -20,7 +20,12 @@ export function parseCountedSingle(source){
   if(++depth>32||++nodes>1024)fail('expression budget');
   let a;
   if(eat('(')){a=expr(1,binder,terminal);need(')');}
-  else if(eat('-'))a={k:'neg',a:checked(expr(7,binder,terminal),'int'),t:'int'};
+  else if(eat('-')){
+   // Only this immediate magnitude needs the sign to fit in i64.
+   // An outer negation still goes through checked arithmetic.
+   if(eat('9223372036854775808'))a=lit(-9223372036854775808n);
+   else a={k:'neg',a:checked(expr(7,binder,terminal),'int'),t:'int'};
+  }
   else if(/^[0-9]+$/.test(peek()??'')){const x=peek();if(x.length>19||BigInt(x)>9223372036854775807n)fail('i64 literal');i++;a=lit(BigInt(x));}
   else if(binder!==null){if(name()!==binder)fail('projection binder only');a={k:'binder',t:'int'};}
   else if(eat('readch')){if(!terminal||pending||name()!==channel||queue.length===0)fail('terminal ready read required');a=queue.shift();}
@@ -67,6 +72,8 @@ export function emitCountedSingle(source,target){
  function temp(){const n='t'+next++;decl.push(isC?'int64_t '+n+' = 0;':'logic signed [63:0] '+n+';');return n;}
  const literal=n=>isC?'INT64_C('+n+')':"64'sd"+n;
  function emit(e,out){
+  if(e.k==='lit'&&e.n==='-9223372036854775808')
+   return isC?'INT64_MIN':"64'sh8000000000000000";
   if(e.k==='lit')return literal(e.n);
   if(e.k==='ref')return 'v'+e.n;
   const a=emit(e.a,out),r=temp();
