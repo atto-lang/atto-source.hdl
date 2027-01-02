@@ -104,11 +104,11 @@ struct ActorHeader {
     emits: Option<(usize, String)>,
     /// `val` that holds the result of `handle_state`, if there is one.
     answer: Option<Answer>,
-    /// First token of the argument of `handle_state`. An actor that emits may
-    /// do without one.
+    /// First token of the argument of `handle_state`, if it is used.
     body: Option<usize>,
-    /// First token of the statements that emit.
-    emission: usize,
+    /// First token of the statements that emit, or that answer without
+    /// `handle_state`.
+    statements: usize,
 }
 
 struct Answer {
@@ -139,10 +139,19 @@ struct Parser<'a> {
     locals: Vec<(String, Binding)>,
     /// Set inside `receive`.
     actor: Option<Scope<'a>>,
-    /// The class that statements may emit, instead of returning a value.
-    emits: Option<&'a Message>,
+    /// What the last statement on every path does.
+    ending: Ending<'a>,
     /// The first operation that is too slow for one cycle.
     slow: Cell<Option<Slow>>,
+}
+
+#[derive(Clone, Copy)]
+enum Ending<'a> {
+    Return,
+    /// Emit a message of this class, or nothing.
+    Emit(&'a Message),
+    /// Answer a message of this class.
+    Answer(&'a Message),
 }
 
 struct Scope<'a> {
@@ -155,6 +164,14 @@ struct Scope<'a> {
     state: Vec<(String, Expr)>,
     /// Assignments so far, which name the variables holding new values.
     writes: usize,
+}
+
+/// Whether `self.handle_state` or `handle_state` comes next.
+fn calls_state<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    match words.next() {
+        Some("self") => words.next() == Some(".") && words.next() == Some("handle_state"),
+        first => first == Some("handle_state"),
+    }
 }
 
 /// What both conditionals in expressions and in statements are built from.
@@ -221,7 +238,7 @@ impl<'a> Parser<'a> {
             nodes: 0,
             locals: Vec::new(),
             actor: None,
-            emits: None,
+            ending: Ending::Return,
             slow: Cell::new(None),
         }
     }
@@ -333,6 +350,12 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
                 slow |= p.slow.get().is_some();
                 (turn, p.nodes)
             }
+            None if emits.is_none() => {
+                let mut p = parser(h.statements);
+                let turn = p.direct_answer(&h, message)?;
+                slow |= p.slow.get().is_some();
+                (turn, p.nodes)
+            }
             None => {
                 // No result to use, and the state stays as it is.
                 let nothing = Expr::Const(Value::Bool(false));
@@ -345,7 +368,7 @@ pub(crate) fn parse_library(ts: &[Token]) -> Result<Library, Fail> {
         };
         let mut emission = None;
         if let Some(emits) = emits {
-            let mut p = parser(h.emission);
+            let mut p = parser(h.statements);
             p.nodes = nodes;
             emission = Some(Emission {
                 result: h.answer.as_ref().map(|a| a.name.clone()),
@@ -917,10 +940,11 @@ impl<'a> Parser<'a> {
         };
         // `val x = handle_state(...); mail.respond_with(x);`, or the same
         // with the call as the argument. An actor that emits has statements
-        // that may use `x` instead.
+        // that may use `x` instead. Without `handle_state` there are only
+        // statements.
         let mut answer = None;
         let mut body = None;
-        if self.is("val") && (emits.is_none() || self.binds_state()) {
+        if self.is("val") && self.binds_state() {
             self.take();
             let mut declared = None;
             if !self.next_is("=") && !self.next_is(":") {
@@ -944,8 +968,8 @@ impl<'a> Parser<'a> {
                 ty: declared,
             });
         }
-        let emission = self.i;
-        if emits.is_some() {
+        let statements = self.i;
+        if emits.is_some() || (answer.is_none() && !self.answers_from_state(&mail)) {
             while !self.is(EOF) && !self.is("end") {
                 self.take();
             }
@@ -966,7 +990,7 @@ impl<'a> Parser<'a> {
                 emits,
                 answer,
                 body,
-                emission,
+                statements,
             });
         }
         for word in [mail.as_str(), ".", "respond_with", "("] {
@@ -976,18 +1000,7 @@ impl<'a> Parser<'a> {
             Some(answer) => self.expect(&answer.name)?,
             None => body = Some(self.state_callback()?),
         }
-        self.expect(")")?;
-        // The reply slot is reserved before the turn, so staging cannot fail,
-        // but source may not ignore the `Result`.
-        let after = self.peek().at;
-        if !self.eat(".") {
-            let detail = "respond_with returns a Result; add .or_throw()";
-            return fail("HDL_RESULT_IGNORED", after, detail);
-        }
-        for word in ["or_throw", "(", ")"] {
-            self.expect(word)?;
-        }
-        self.end_statement()?;
+        self.answered()?;
         self.expect(close)?;
         self.expect("end")?;
         Ok(ActorHeader {
@@ -1002,21 +1015,41 @@ impl<'a> Parser<'a> {
             emits: None,
             answer,
             body,
-            emission,
+            statements,
         })
+    }
+
+    /// `).or_throw();`, after the answer.
+    fn answered(&mut self) -> Result<(), Fail> {
+        self.expect(")")?;
+        // The reply slot is reserved before the turn, so staging cannot fail,
+        // but source may not ignore the `Result`.
+        let after = self.peek().at;
+        if !self.eat(".") {
+            let detail = "respond_with returns a Result; add .or_throw()";
+            return fail("HDL_RESULT_IGNORED", after, detail);
+        }
+        for word in ["or_throw", "(", ")"] {
+            self.expect(word)?;
+        }
+        self.end_statement()
+    }
+
+    /// Whether `mail.respond_with(self.handle_state(...))` comes next.
+    fn answers_from_state(&self, mail: &str) -> bool {
+        let mut words = self.ts[self.i..].iter().map(|t| t.value.as_str());
+        let call = [mail, ".", "respond_with", "("];
+        call.iter().all(|w| words.next() == Some(w)) && calls_state(words)
     }
 
     /// Whether the `val` that comes next holds the result of `handle_state`.
     fn binds_state(&self) -> bool {
         let words = self.ts[self.i..].iter().map(|t| t.value.as_str());
-        let mut value = words
+        let value = words
             .take_while(|w| *w != ";" && *w != EOF)
             .skip_while(|w| *w != "=")
             .skip(1);
-        match value.next() {
-            Some("self") => value.next() == Some(".") && value.next() == Some("handle_state"),
-            first => first == Some("handle_state"),
-        }
+        calls_state(value)
     }
 
     /// Skip `self.handle_state(...)`; returns where its argument starts.
@@ -1146,6 +1179,14 @@ impl<'a> Parser<'a> {
         Turn::Done(std::iter::once(reply).chain(values).collect())
     }
 
+    /// The statements of a `receive` that answers without `handle_state`. They
+    /// cannot reach the state, which stays as it is.
+    fn direct_answer(&mut self, h: &'a ActorHeader, message: &'a Message) -> Result<Turn, Fail> {
+        self.ending = Ending::Answer(message);
+        let state = h.state.iter().map(|s| (s.name.clone(), current(s)));
+        self.statements(h, message, state.collect())
+    }
+
     /// The statements of `receive` after `handle_state`, whose result has the
     /// type `result`.
     fn emission(
@@ -1155,19 +1196,29 @@ impl<'a> Parser<'a> {
         emits: &'a Message,
         result: Ty,
     ) -> Result<Turn, Fail> {
-        self.emits = Some(emits);
+        self.ending = Ending::Emit(emits);
+        if let Some(answer) = &h.answer {
+            self.locals
+                .push((answer.name.clone(), Binding::Runtime(result)));
+        }
+        self.statements(h, message, Vec::new())
+    }
+
+    /// Statements outside `handle_state`, and the end of the actor.
+    fn statements(
+        &mut self,
+        h: &'a ActorHeader,
+        message: &'a Message,
+        state: Vec<(String, Expr)>,
+    ) -> Result<Turn, Fail> {
         self.actor = Some(Scope {
             mail: &h.mail,
             message,
             alias: String::new(),
             writable: false,
-            state: Vec::new(),
+            state,
             writes: 0,
         });
-        if let Some(answer) = &h.answer {
-            self.locals
-                .push((answer.name.clone(), Binding::Runtime(result)));
-        }
         let body = self.block(0)?;
         if !self.eat("}") {
             self.expect("end")?;
@@ -1188,8 +1239,7 @@ impl<'a> Parser<'a> {
             self.take();
         }
         if self.is("handle_state") {
-            let detail = "handle_state comes first, as val name = self.handle_state(...)";
-            return fail("HDL_ACTOR_UNSUPPORTED", self.peek().at, detail);
+            return fail("HDL_ACTOR_UNSUPPORTED", self.peek().at, STATE_FIRST);
         }
         self.expect("emit")?;
         self.expect("(")?;
@@ -1207,6 +1257,40 @@ impl<'a> Parser<'a> {
         }
         let yes = Expr::Const(Value::Bool(true));
         Ok(Turn::Done(std::iter::once(yes).chain(fields).collect()))
+    }
+
+    /// `mail.respond_with(e).or_throw();`, the last statement of its path.
+    fn respond(&mut self, message: &'a Message, d: usize) -> Result<Turn, Fail> {
+        let at = self.peek().at;
+        if self.ends_block() {
+            let detail = "every path must answer with mail.respond_with(...)";
+            return fail("HDL_ACTOR_REPLY", at, detail);
+        }
+        if self.is("return") || self.is("^") {
+            let detail = "receive returns void and answers with mail.respond_with(...)";
+            return fail("HDL_ACTOR_REPLY", at, detail);
+        }
+        if self.is("self") || self.is("handle_state") {
+            return fail("HDL_ACTOR_UNSUPPORTED", at, STATE_FIRST);
+        }
+        let mail = self.actor.as_ref().expect("inside receive").mail;
+        for word in [mail, ".", "respond_with", "("] {
+            self.expect(word)?;
+        }
+        let want = message.reply.expect("only requests are answered");
+        let at = self.peek().at;
+        let mut reply = self.expression(d)?;
+        self.adapt(&mut reply, want, at)?;
+        if reply.ty() != want {
+            let detail = format!("{} is answered with {}", message.name, spell(want));
+            return fail("HDL_MISMATCH", at, detail);
+        }
+        self.answered()?;
+        if !self.ends_block() {
+            let detail = "the answer must be the last statement: a turn answers once";
+            return fail("HDL_ACTOR_REPLY", self.peek().at, detail);
+        }
+        Ok(self.done(reply))
     }
 
     fn ends_block(&self) -> bool {
@@ -1271,6 +1355,10 @@ impl<'a> Parser<'a> {
             let scope = self.actor.as_ref().expect("inside handle_state");
             return Ok(Some(scope.state[k].1.clone()));
         }
+        let outside = scope.alias.is_empty();
+        if outside && (name == "handle_state" || name == "self" && self.is(".")) {
+            return fail("HDL_ACTOR_UNSUPPORTED", self.ts[self.i - 1].at, STATE_FIRST);
+        }
         if name != mail {
             return Ok(None);
         }
@@ -1305,10 +1393,12 @@ impl<'a> Parser<'a> {
             return Ok(bind(Some(bound), body));
         }
         let prefixed = self.eat("do");
-        if let Some(message) = self.emits.filter(|_| !prefixed && !self.is_conditional()) {
-            return self.emit(message, d);
-        }
         if !prefixed && !self.is_conditional() {
+            match self.ending {
+                Ending::Return => {}
+                Ending::Emit(message) => return self.emit(message, d),
+                Ending::Answer(message) => return self.respond(message, d),
+            }
             if !self.eat("^") {
                 self.expect("return")?;
             }
@@ -1367,13 +1457,21 @@ impl<'a> Parser<'a> {
     }
 
     /// What follows a conditional without `else`. Arms that return never get
-    /// here, but arms that emit would, so nothing may follow those.
+    /// here, but arms that emit or answer would, so nothing may follow those.
     fn otherwise(&mut self, d: usize) -> Result<Turn, Fail> {
-        if self.emits.is_some() && !self.ends_block() {
-            let detail = "nothing may follow a conditional that emits; use else";
-            return fail("HDL_EMIT_LIMIT", self.peek().at, detail);
-        }
-        self.block(d + 1)
+        let (code, detail) = match self.ending {
+            _ if self.ends_block() => return self.block(d + 1),
+            Ending::Return => return self.block(d + 1),
+            Ending::Emit(_) => (
+                "HDL_EMIT_LIMIT",
+                "nothing may follow a conditional that emits; use else",
+            ),
+            Ending::Answer(_) => (
+                "HDL_ACTOR_REPLY",
+                "nothing may follow a conditional that answers; use else",
+            ),
+        };
+        fail(code, self.peek().at, detail)
     }
 
     /// Parse a block or arm whose variables end with it.
@@ -2047,6 +2145,8 @@ impl<'a> Parser<'a> {
     }
 }
 
+const STATE_FIRST: &str = "state is only reachable in handle_state, which comes first, as \
+                           val name = self.handle_state(...)";
 const OVERFLOW: &str = "constant is out of range for its type";
 
 fn spell(ty: Ty) -> String {
