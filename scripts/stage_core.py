@@ -34,7 +34,11 @@ def stage(common, dest):
     if (profile["backend"] != "hdl" or profile["upstream"] != pin
             or profile["schema"] != "atto.stdlib.profile-selection.v1"):
         raise ValueError("profile identity mismatch")
-    sources = profile["sources"]
+    # Only stage adopted modules. Selection alone does not establish that the
+    # compiler has adopted a source. Hosted references are never copied.
+    inventory = Path(__file__).resolve().parents[1] / "vendor/atto-stdlib/lock.json"
+    adopted = {unit["source"] for unit in json.loads(inventory.read_text())["units"]}
+    sources = [name for name in profile["sources"] if name in adopted]
     required = {"stdlib/core/" + name + ".atto" for name in
                 ("identity", "byte_bounds", "u32_endian", "size_math")}
     if not required.issubset(sources) or sorted(set(sources)) != sources:
