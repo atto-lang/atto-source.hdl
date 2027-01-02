@@ -1926,12 +1926,24 @@ impl<'a> Parser<'a> {
 
     /// Replace arithmetic on constants by its value, so a constant overflow is a
     /// compile error instead of a circuit that always faults. What is left
-    /// becomes hardware, so this also finds what is too slow
-    /// for one cycle.
+    /// becomes hardware, so this also finds what is too slow for one cycle.
     fn fold(&self, e: &mut Expr, at: usize) -> Result<(), Fail> {
         let Expr::Arith { op, ty, lhs, rhs } = e else {
             return Ok(());
         };
+        let slow = match op {
+            ArithOp::Add | ArithOp::Sub => false,
+            ArithOp::Mul => ty.bits > MAX_MULTIPLY_BITS,
+            ArithOp::Div | ArithOp::Rem => true,
+        };
+        if slow {
+            // A conditional on constants is a constant too, and needs no circuit.
+            for operand in [&mut *lhs, &mut *rhs] {
+                if let Some(Ok(v)) = operand.constant() {
+                    **operand = Expr::Const(v);
+                }
+            }
+        }
         if let (Expr::Const(Value::Int(_, a)), Expr::Const(Value::Int(_, b))) = (&**lhs, &**rhs) {
             match op.apply(*ty, *a, *b) {
                 Some(v) => *e = Expr::Const(Value::Int(*ty, v)),
@@ -1940,11 +1952,7 @@ impl<'a> Parser<'a> {
                 }
                 None => return fail("HDL_CONSTANT_OVERFLOW", at, OVERFLOW),
             }
-        } else if match op {
-            ArithOp::Add | ArithOp::Sub => false,
-            ArithOp::Mul => ty.bits > MAX_MULTIPLY_BITS,
-            ArithOp::Div | ArithOp::Rem => true,
-        } {
+        } else if slow {
             self.slow.set(self.slow.get().or(Some((at, *op))));
         }
         Ok(())

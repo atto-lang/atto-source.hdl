@@ -112,6 +112,9 @@ fn a_turn_says_how_many_cycles_it_needs() {
         ("u16", "Integer.div_trunc(a, b) + b", 9),
         ("i32", "Integer.div_trunc(a, 10)", 17),
         ("u8", "Integer.div_trunc(Integer.div_trunc(a, b), 3)", 8),
+        ("u8", "Integer.div_trunc(a, Integer.div_trunc(b, 3))", 8),
+        ("int", "Integer.div_trunc(10, true ? 2 : 1) + a", 1),
+        ("int", "(true ? 1000 : 1) * 3 + a", 1),
         ("int", "Integer.div_trunc(a, b) + Integer.rem(a, b)", 66),
         ("int", "Integer.div_trunc(a, b) * b + Integer.rem(a, b)", 70),
     ] {
@@ -208,6 +211,7 @@ fn whole_number_division() {
         ("u8", "Integer.div_trunc(a, 256)", "HDL_LITERAL_RANGE"),
         ("int", "Integer.div_trunc(1, 0)", "HDL_DIVIDE_BY_ZERO"),
         ("int", "Integer.rem(1, 0)", "HDL_DIVIDE_BY_ZERO"),
+        ("int", "Integer.rem(1, 2 > 1 ? 0 : 1)", "HDL_DIVIDE_BY_ZERO"),
         ("i8", "Integer.div_trunc(-128, -1)", "HDL_CONSTANT_OVERFLOW"),
     ] {
         let source = scaler(&cycles(1024), ty, expr);
@@ -215,6 +219,17 @@ fn whole_number_division() {
     }
     let function = "fnc half(u8 x): u8 { return Integer.div_trunc(x, 2); } ";
     assert_eq!(code(function), "HDL_DIVIDE_CYCLES");
+    // Constants need no circuit, in a conditional either.
+    let constant = "fnc f(int a): int {
+        const int k = Integer.div_trunc(10, true ? 2 : 1);
+        const int m = (true ? 1000 : 1) * 3;
+        return a + k + m;
+    }";
+    let plain = "fnc f(int a): int { return a + 5 + 3000; }";
+    let [constant, plain] = [constant, plain].map(|s| compile_int(s, Emit::SystemVerilog).unwrap());
+    assert_eq!(constant, plain);
+    let zero = "fnc f(int a): int { const k = Integer.div_trunc(10, true ? 0 : 1); return a + k; }";
+    assert_eq!(code(zero), "HDL_DIVIDE_BY_ZERO");
     // A quotient that nothing uses takes its time too.
     let unused = scaler(&cycles(1), "u8", "a").replace(
         "s.last = a;",
