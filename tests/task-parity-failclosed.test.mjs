@@ -68,7 +68,7 @@ test('actual CLI rejects task source without generating any RTL artifact',()=>{
 
 // Identical source from the public shared corpus; reject task semantics, not merely '='.
 test('branch writeback guests reject with task-specific diagnostic before any RTL',()=>{
-  const fixtures=[["inline-shortcircuit-writeback","adea3e544fd92d4b79387f7dc9881e36ecae65f3"],["inline-conditional-writeback","84c0e81f83361e00be1f3441fc4171546654609f"],["inline-match-writeback","2a85a1d585bb8b3ff98afcea5d0f201c911c8de3"],["inline-ternary-writeback","3c756a785b22eea6b3d076f1c506c642dce4a839"]];
+  const fixtures=[["inline-shortcircuit-writeback","d589af398109693debe9d33b6b6b77061b1b7b29"],["inline-conditional-writeback","139b6202bd812ad975665289f4b63801494a3836"],["inline-match-writeback","2e61963edd257a0323ecd78a6513ec41fcd39595"],["inline-ternary-writeback","422be3171e44a328c0ffd0478fb06eb555429c12"]];
   const folder=mkdtempSync(join(tmpdir(),'atto-hdl-branch-task-'));
   try{
     const output=join(folder,'task.sv');

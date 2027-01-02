@@ -20,10 +20,10 @@ define module zorde_varuint31 as
     let int width = varuint31_encoded_octets(value);
     if width < 0 || slot < 0 || slot >= width; do return -1; fi
     let int digit = value;
-    if slot eq 1; do digit = value / 128; fi
-    if slot eq 2; do digit = value / 16384; fi
-    if slot eq 3; do digit = value / 2097152; fi
-    if slot eq 4; do digit = value / 268435456; fi
+    if slot eq 1; do set digit <- value / 128; fi
+    if slot eq 2; do set digit <- value / 16384; fi
+    if slot eq 3; do set digit <- value / 2097152; fi
+    if slot eq 4; do set digit <- value / 268435456; fi
     // digit is nonnegative and <= 2^31-1; the product cannot overflow.
     // Derive the remainder from checked truncated integer quotient.
     let int octet = digit - (digit / 128) * 128;
