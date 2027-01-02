@@ -1,7 +1,7 @@
 name: Shared stdlib source pins
 on:
   pull_request:
-    paths: ['stdlib/**', 'library/**', 'core/**', 'alloc/**', 'vendor/atto-stdlib/**', '.github/workflows/shared-stdlib-pins.yml']
+    paths: ['scripts/stage_core.py', 'stdlib/**', 'library/**', 'core/**', 'alloc/**', 'vendor/atto-stdlib/**', '.github/workflows/shared-stdlib-pins.yml']
   push:
     branches: [main]
 permissions:
@@ -13,3 +13,24 @@ jobs:
       tool_revision: bfb40d8f4447bff8c635a0e767f08365ca557e4e
       require_lock: true
       compare_base: true
+  freestanding-bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: atto-source.hdl
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-common-source
+          ref: 126e079ff634f2f312c1483abc54b64e29d5da60
+          path: atto-common-source
+          persist-credentials: false
+      - name: Verify exclusive freestanding core staging
+        run: |
+          python3 atto-source.hdl/scripts/stage_core.py atto-common-source "$RUNNER_TEMP/hdl-core"
+          cd atto-source.hdl
+          node --test tests/freestanding-core-source-contract.test.mjs
+          test ! -e "$RUNNER_TEMP/hdl-core/stdlib/alloc"
+          test ! -e "$RUNNER_TEMP/hdl-core/stdlib/actor"
+          test ! -e "$RUNNER_TEMP/hdl-core/stdlib/std"
