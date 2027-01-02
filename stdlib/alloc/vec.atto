@@ -1,5 +1,5 @@
 // Compiler-local source candidate for atto-source.hdl; no shared source dependency.
-// Backend-owned alloc/vec module. Array<T> provides the actual heap storage;
+// Backend-owned alloc/vec module. Array<T> provides heap storage;
 // Vec<T> owns that backing array and never returns an unproven mutable alias.
 // A consuming generic formal is a TARGET; backends without typed ownership
 // contracts must reject, never silently move a borrowed argument.
@@ -22,7 +22,7 @@ define module alloc_vec as
     return self.values.size == 0;
   }
 
-  pub mtd (mut self: Vec<T>) push(take! T item) -> void {
+  pub mtd (mut self: Vec<T>) push(rebind T item) -> void {
     self.values.add(take! item);
     return;
   }
