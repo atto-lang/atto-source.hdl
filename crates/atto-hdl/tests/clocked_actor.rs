@@ -6,6 +6,9 @@ use atto_hdl::{compile_int, parse_int, Emit};
 
 const ACCUMULATOR: &str = include_str!("../../../tests/fixtures/clocked-actor-v1/accumulator.atto");
 
+/// The division example of section 9 of the same proposal.
+const PERCENT: &str = include_str!("../../../tests/fixtures/clocked-actor-v1/percent.atto");
+
 const ADD: &str = "define class Add implements UnaryRequest<int> as val int amount; end ";
 
 /// An actor with state `int total` and `bool seen`, and this callback.
@@ -261,7 +264,11 @@ fn everything_else_is_rejected() {
             "amount;\n      return",
             "amount\n      return",
         ),
-        ("HDL_SYNTAX", "self.handle_state", "other.handle_state"),
+        (
+            "HDL_CALL_UNSUPPORTED",
+            "self.handle_state",
+            "other.handle_state",
+        ),
         (
             "HDL_CALL_UNSUPPORTED",
             "return s.total\n",
@@ -281,5 +288,148 @@ fn everything_else_is_rejected() {
         let (head, tail) = ACCUMULATOR.split_at(at);
         let source = format!("{head}{to}{}", &tail[from.len()..]);
         assert_eq!(code(&source), expected, "{from} -> {to}");
+    }
+}
+
+/// An actor with the same state as [`actor`], whose `receive` has these statements.
+fn direct(statements: &str) -> String {
+    format!(
+        "{ADD}#[mailbox_capacity(1)] define serial actor A as
+         state {{ let int total: 0; let bool seen: false; }}
+         receive(ActorMail<Add> mail): void {{ {statements} }}
+         end"
+    )
+}
+
+/// An answer that does not need the state needs no `handle_state`, and is the
+/// same hardware as one that reads the state and ignores it.
+#[test]
+fn an_actor_may_answer_without_handle_state() {
+    const ANSWER: &str = "mail.respond_with(";
+    const THROW: &str = ").or_throw();";
+    for body in [
+        "return mail.value.amount;",
+        "return mail.value.amount - 2 + 1;",
+        "return -7;",
+        "val x = mail.value.amount + 1; val int y = x - 3; return if x < y then x else y fi;",
+        "const k = 5; return mail.value.amount + k;",
+        // Evaluated although nothing uses it, so it can fail.
+        "val unused = mail.value.amount + 1; return 0;",
+        "if mail.value.amount > 9 { return 1; } else { return 2; }",
+        "do if mail.value.amount > 9 then return 1; else return 2; fi",
+        "if mail.value.amount > 9 do return 1; elif mail.value.amount > 5 do return 2; else return 3; fi",
+        "val x = mail.value.amount;
+         if x > 9 { val y = x + 1; return y; } else { if x > 5 { return x; } else { return 0; } }",
+    ] {
+        // Every `return e;` becomes `mail.respond_with(e).or_throw();`.
+        let statements: String = body
+            .split_inclusive(';')
+            .map(|part| match part.split_once("return ") {
+                Some((before, e)) => format!("{before}{ANSWER}{}{THROW}", e.trim_end_matches(';')),
+                None => part.to_string(),
+            })
+            .collect();
+        let without = direct(&statements);
+        let with = actor(&format!("critical-read |s| -> {{ {body} }}"));
+        for emit in [Emit::SystemVerilog, Emit::Mlir] {
+            let ours = compile_int(&without, emit).unwrap_or_else(|e| panic!("{statements}: {e}"));
+            assert_eq!(ours, compile_int(&with, emit).unwrap(), "{statements}");
+        }
+    }
+    let library = parse_int(&direct(
+        "mail.respond_with(mail.value.amount + 1).or_throw();",
+    ));
+    let library = library.unwrap();
+    let state = [Value::int(41), Value::Bool(true)];
+    let turn = |amount| library.evaluate_turn("A", &state, &[Value::int(amount)]);
+    let same = state.to_vec();
+    assert_eq!(turn(6).unwrap(), Ok((Value::int(7), same)));
+    assert_eq!(turn(i64::MAX).unwrap(), Err(EvalError::Fault));
+}
+
+#[test]
+fn the_division_example_of_the_proposal_compiles() {
+    let library = parse_int(PERCENT).unwrap();
+    let turn = |part, whole| {
+        let message = [Value::int(part), Value::int(whole)];
+        let turn = library.evaluate_turn("Percent", &[], &message).unwrap();
+        turn.map(|(reply, _)| reply)
+    };
+    assert_eq!(turn(1, 3), Ok(Value::int(33)));
+    assert_eq!(turn(-1, 3), Ok(Value::int(-33)));
+    assert_eq!(turn(1, 0), Err(EvalError::Fault));
+    assert_eq!(turn(i64::MAX, 3), Err(EvalError::Fault));
+    let head = PERCENT.find("    val percent").unwrap();
+    let with = PERCENT[..head].to_string()
+        + "mail.respond_with(self.handle_state(critical-read |s| -> {
+             val percent = Integer.div_trunc(mail.value.part * 100, mail.value.whole);
+             return percent;
+           })).or_throw(); end end";
+    for emit in [Emit::SystemVerilog, Emit::Mlir] {
+        let ours = compile_int(PERCENT, emit).unwrap();
+        assert_eq!(ours, compile_int(&with, emit).unwrap());
+    }
+    for (cycles, fits) in [(69, false), (70, true)] {
+        let source = PERCENT.replace("turn_cycles(80)", &format!("turn_cycles({cycles})"));
+        assert_eq!(parse_int(&source).is_ok(), fits, "{cycles}");
+    }
+}
+
+#[test]
+fn an_answer_is_given_once_and_state_stays_closed() {
+    const OK: &str = "mail.respond_with(1).or_throw();";
+    assert!(parse_int(&direct(OK)).is_ok());
+    for (expected, statements) in [
+        // Every path answers, exactly once, as its last statement.
+        ("HDL_ACTOR_REPLY", ""),
+        ("HDL_ACTOR_REPLY", "val x = 1;"),
+        ("HDL_ACTOR_REPLY", "return 1;"),
+        ("HDL_ACTOR_REPLY", "^ 1;"),
+        ("HDL_ACTOR_REPLY", "OK OK"),
+        ("HDL_ACTOR_REPLY", "OK val x = 1;"),
+        ("HDL_ACTOR_REPLY", "if mail.value.amount > 1 { OK }"),
+        ("HDL_ACTOR_REPLY", "if mail.value.amount > 1 { OK } OK"),
+        (
+            "HDL_ACTOR_REPLY",
+            "if mail.value.amount > 1 { OK } else { }",
+        ),
+        ("HDL_RESULT_IGNORED", "mail.respond_with(1);"),
+        ("HDL_MISMATCH", "mail.respond_with(true).or_throw();"),
+        ("HDL_MISMATCH", "val bool x = mail.value.amount; OK"),
+        ("HDL_DUPLICATE", "val mail = 1; OK"),
+        // State is reachable only inside handle_state, which comes first.
+        ("HDL_UNBOUND", "mail.respond_with(total).or_throw();"),
+        (
+            "HDL_CALL_UNSUPPORTED",
+            "mail.respond_with(s.total).or_throw();",
+        ),
+        (
+            "HDL_ACTOR_UNSUPPORTED",
+            "mail.respond_with(self.total).or_throw();",
+        ),
+        ("HDL_ACTOR_UNSUPPORTED", "self.total = 1; OK"),
+        (
+            "HDL_ACTOR_UNSUPPORTED",
+            "handle_state(critical-write |s| -> 1); OK",
+        ),
+        (
+            "HDL_ACTOR_UNSUPPORTED",
+            "val x = 1; val y = self.handle_state(critical-read |s| -> s.total); OK",
+        ),
+        (
+            "HDL_ACTOR_UNSUPPORTED",
+            "mail.respond_with(1 + self.handle_state(critical-read |s| -> 1)).or_throw();",
+        ),
+        (
+            "HDL_ACTOR_UNSUPPORTED",
+            "if mail.value.amount > 1 { OK } else {
+             mail.respond_with(self.handle_state(critical-read |s| -> s.total)).or_throw(); }",
+        ),
+    ] {
+        assert_eq!(
+            code(&direct(&statements.replace("OK", OK))),
+            expected,
+            "{statements}"
+        );
     }
 }

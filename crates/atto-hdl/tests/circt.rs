@@ -810,9 +810,42 @@ fn clocked_actors_match_the_specified_protocol() {
         check(&gold, design, 2, true);
         proofs += 1;
     }
+    // An actor that answers without `handle_state`.
+    const DIRECT: &str = "
+          if mail.value.keep { mail.respond_with(7).or_throw(); }
+          else { mail.respond_with(mail.value.value_in + 1).or_throw(); }
+        end
+      end";
+    let mut wrong_answers = 0;
+    for cycles in [1, 3] {
+        let (source, gold) = cell_over_u8(2, cycles);
+        let start = source.find("mail.respond_with(").unwrap();
+        let source = source[..start].to_string() + DIRECT;
+        let held = "reply <= fails ? 8'd0 : held;";
+        assert!(gold.contains(held));
+        let answer = "reply <= fails ? 8'd0 : mail[8] ? 8'd7 : mail[7:0] + 8'd1;";
+        let gold = gold.replace(held, answer);
+        let what = format!("a direct answer in {cycles} cycles");
+        let ours = compile_int(&source, Emit::SystemVerilog).unwrap();
+        let circt = export_verilog(&compile_int(&source, Emit::Mlir).unwrap(), &dir.0);
+        for design in [&ours, &circt] {
+            check_sequences(&gold, design, STEPS, true, &what, &dir.0);
+            proofs += 1;
+        }
+        for (from, to) in [
+            ("respond_with(7)", "respond_with(6)"),
+            ("if mail.value.keep", "if !mail.value.keep"),
+        ] {
+            let wrong = source.replace(from, to);
+            assert_ne!(source, wrong, "{from}");
+            let wrong = compile_int(&wrong, Emit::SystemVerilog).unwrap();
+            check_sequences(&gold, &wrong, STEPS, false, &what, &dir.0);
+            wrong_answers += 1;
+        }
+    }
     println!(
         "CLOCKED_ACTOR_PASS: {proofs} proofs of {STEPS} cycles; {} mutants refuted",
-        MUTANTS.len()
+        MUTANTS.len() + wrong_answers
     );
 }
 

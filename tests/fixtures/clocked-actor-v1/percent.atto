@@ -1,0 +1,12 @@
+define class Share implements UnaryRequest<int> as
+  val int part;
+  val int whole;
+end
+
+#[mailbox_capacity(2), turn_cycles(80)]
+define serial actor Percent as
+  receive(ActorMail<Share> mail): void ::
+    val percent = Integer.div_trunc(mail.value.part * 100, mail.value.whole);
+    mail.respond_with(percent).or_throw();
+  end
+end

@@ -138,11 +138,17 @@ end
     the same values share one divider.
 * `receive` returns `void` and answers with
   `mail.respond_with(...).or_throw()`, as atto-spec
-  `decisions/2026-12-31-open-surface-forms.md` (Q9) rules. The answer is one
-  `handle_state` callback, `critical-write` or `critical-read`, passed directly
-  or through a `val`; it cannot be used in a larger expression yet. Inside a
-  statement conditional, every arm must return; an assignment cannot fall
-  through past `fi`.
+  `decisions/2026-12-31-open-surface-forms.md` (Q9) rules.
+  * State is reachable only in a `handle_state` callback, `critical-write` or
+    `critical-read`. Its result is the answer, passed directly or through a
+    `val`; it cannot be used in a larger expression yet. Inside a statement
+    conditional, every arm must return; an assignment cannot fall through past
+    `fi`.
+  * An answer that does not need the state needs no `handle_state`. `receive` then
+    has ordinary statements, and every path ends with one
+    `mail.respond_with(...).or_throw()`, as in
+    [`percent.atto`](../../tests/fixtures/clocked-actor-v1/percent.atto). Nothing
+    may follow an answer, so a conditional that answers needs an `else`.
 * `define serial unary actor` and a `receives Add` clause are accepted.
 * Messages are classes that implement `UnaryRequest<T>`, or `OneWayMessage` in a
   pipeline (below). `T` and the fields are
