@@ -196,6 +196,24 @@ fn designs() -> Vec<Design> {
             });
         }
     }
+    for (ty, cycles, floor_mhz) in [
+        ("i8", 4, 80.0),
+        ("i16", 9, 89.0),
+        ("i32", 17, 75.0),
+        ("i64", 66, 88.0),
+    ] {
+        all.push(Design {
+            label: format!("{ty} division, cycles {cycles}"),
+            module: "ores_Scaler",
+            source: scaler(ty, "Integer.div_trunc(mail.value.a, mail.value.b)", cycles),
+            backend: Emit::SystemVerilog,
+            floor_mhz,
+            simulate: Some((
+                "multiply-actor-rtl.mjs",
+                vec![ty.into(), cycles.to_string(), "div_trunc".into()],
+            )),
+        });
+    }
     for (ty, cycles, floor_mhz) in [("i16", 1, 70.0), ("i32", 4, 88.0), ("i64", 6, 81.0)] {
         all.push(Design {
             label: format!("{ty} multiplication and addition, cycles {cycles}"),

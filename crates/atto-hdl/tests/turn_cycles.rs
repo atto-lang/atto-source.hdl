@@ -107,9 +107,16 @@ fn a_turn_says_how_many_cycles_it_needs() {
         ("i32", "a * b * s.last", 4),
         ("i64", "if a * b > 9 then a * 3 else b fi", 4),
         ("i64", "(a * b + 1) * b", 8),
+        ("int", "Integer.div_trunc(1000, 7) + a", 1),
+        ("i8", "Integer.div_trunc(a, b)", 4),
+        ("u16", "Integer.div_trunc(a, b) + b", 9),
+        ("i32", "Integer.div_trunc(a, 10)", 17),
+        ("u8", "Integer.div_trunc(Integer.div_trunc(a, b), 3)", 8),
+        ("int", "Integer.div_trunc(a, b) + Integer.rem(a, b)", 66),
+        ("int", "Integer.div_trunc(a, b) * b + Integer.rem(a, b)", 70),
     ] {
         let source = |n| scaler(&cycles(n), ty, expr);
-        for n in [needs, needs + 1, 64] {
+        for n in [needs, needs + 1, 100] {
             parse_int(&source(n)).unwrap_or_else(|e| panic!("{ty} {expr} in {n}: {e}"));
         }
         if needs > 1 {
@@ -170,6 +177,50 @@ fn slow_functions_belong_to_turns() {
             );
         }
     }
+}
+
+/// What the two division functions accept.
+#[test]
+fn whole_number_division() {
+    let accepted = [
+        ("i8", "Integer.div_trunc(a, b)"),
+        ("u64", "Integer.div_trunc(a, 10)"),
+        ("u8", "Integer.div_trunc(200, b)"),
+        ("u8", "a + Integer.div_trunc(200, 3)"),
+        ("int", "Integer.rem(a, b,)"),
+        ("int", "Integer.rem(-7, 2) + a"),
+        // Faults when it runs, like any other zero divisor.
+        ("int", "Integer.div_trunc(a, 0)"),
+    ];
+    for (ty, expr) in accepted {
+        let source = scaler(&cycles(1024), ty, expr);
+        parse_int(&source).unwrap_or_else(|e| panic!("{ty} {expr}: {e}"));
+    }
+    for (ty, expr, wanted) in [
+        ("int", "a / b", "HDL_TOKEN"),
+        ("int", "Integer.mod(a, b)", "HDL_CALL_UNSUPPORTED"),
+        ("int", "Integer.div_trunc(a)", "HDL_SYNTAX"),
+        ("int", "Integer.div_trunc(a, b, a)", "HDL_SYNTAX"),
+        ("int", "Integer.div_trunc(a, a == b)", "HDL_MISMATCH"),
+        // `rem` is only for `int`.
+        ("i32", "Integer.rem(a, b)", "HDL_MISMATCH"),
+        ("u8", "Integer.rem(7, 2)", "HDL_MISMATCH"),
+        ("u8", "Integer.div_trunc(a, 256)", "HDL_LITERAL_RANGE"),
+        ("int", "Integer.div_trunc(1, 0)", "HDL_DIVIDE_BY_ZERO"),
+        ("int", "Integer.rem(1, 0)", "HDL_DIVIDE_BY_ZERO"),
+        ("i8", "Integer.div_trunc(-128, -1)", "HDL_CONSTANT_OVERFLOW"),
+    ] {
+        let source = scaler(&cycles(1024), ty, expr);
+        assert_eq!(code(&source), wanted, "{ty} {expr}");
+    }
+    let function = "fnc half(u8 x): u8 { return Integer.div_trunc(x, 2); } ";
+    assert_eq!(code(function), "HDL_DIVIDE_CYCLES");
+    // A quotient that nothing uses takes its time too.
+    let unused = scaler(&cycles(1), "u8", "a").replace(
+        "s.last = a;",
+        "val u8 q = Integer.div_trunc(a, b); s.last = a;",
+    );
+    assert_eq!(code(&unused), "HDL_TURN_CYCLES");
 }
 
 struct Random(u64);
@@ -265,6 +316,21 @@ fn divided_turns_match_the_evaluator() {
         ("i32", "clamp(area(a, b), top: 1000) + area(a, h: 2)"),
         ("i8", "if a >= b and a * b <= 100 then -a else a + b * 2 fi"),
         ("u16", "(a != b ? a * b : 3) * (b - 1)"),
+        ("i8", "Integer.div_trunc(a, b) - s.last"),
+        (
+            "u8",
+            "Integer.div_trunc(a, b) + Integer.div_trunc(s.last, 3)",
+        ),
+        (
+            "i32",
+            "if b == 0 then a else Integer.div_trunc(a, b) fi * 3",
+        ),
+        ("u64", "Integer.div_trunc(a, b)"),
+        ("int", "Integer.rem(a, b)"),
+        (
+            "int",
+            "Integer.div_trunc(a, b) * b + Integer.rem(a, b) - s.last",
+        ),
     ] {
         let calls = if expr.contains("area") { calls } else { "" };
         let actor = scaler("#[mailbox_capacity(1), turn_cycles(N)]", ty, expr);
@@ -290,12 +356,18 @@ fn divided_turns_match_the_evaluator() {
 fn check_divisions(source: &str) {
     let mut random = Random(1);
     let (mut faults, mut turns, mut divided) = (0, 0, 0);
-    for n in [2, 3, 4, 5, 6, 7, 9, 12, 1024] {
+    for n in [2, 3, 4, 5, 6, 7, 9, 12, 18, 40, 66, 70, 100, 150, 1024] {
         let source = source.replace("turn_cycles(N)", &format!("turn_cycles({n})"));
         let library = match parse_int(&source) {
             Ok(library) => library,
             Err(e) => {
-                assert!(e.code == "HDL_TURN_CYCLES" && n < 6, "{n}: {e}\n{source}");
+                let message = e.to_string();
+                let needs = message.split_once("at least turn_cycles(");
+                let needs = needs.and_then(|(_, rest)| rest.split_once(')')?.0.parse().ok());
+                assert!(
+                    needs.is_some_and(|needs: u32| n < needs),
+                    "{n}: {e}\n{source}"
+                );
                 continue;
             }
         };
@@ -312,8 +384,18 @@ fn check_divisions(source: &str) {
                 assert!(steps.nodes[id].step <= node.step, "{node:?}");
             }
         }
-        for _ in 0..if n == 1024 { 20 } else { 400 } {
-            let message: Vec<Value> = actor.message.iter().map(|p| random.value(p.ty)).collect();
+        let turns_here = match n {
+            0..=18 => 400,
+            19..=150 => 100,
+            _ => 20,
+        };
+        for k in 0..turns_here {
+            let mut message: Vec<Value> =
+                actor.message.iter().map(|p| random.value(p.ty)).collect();
+            // Random values are rarely zero, the divisor that faults.
+            if let (0, Some(Value::Int(_, last))) = (k % 10, message.last_mut()) {
+                *last = 0;
+            }
             let state = actor.state.iter().map(|s| s.initial.ty());
             let state: Vec<Value> = state.map(|ty| random.value(ty)).collect();
             let want = expected(&library, &state, &message);

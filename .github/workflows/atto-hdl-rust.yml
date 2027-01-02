@@ -145,7 +145,7 @@ jobs:
           node tests/actor-pipeline-rtl.mjs "$RUNNER_TEMP/level-alarm.circt.sv"
   multiply:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -179,16 +179,17 @@ jobs:
           "$RUNNER_TEMP/circt/bin/circt-opt" --version
           verilator --version
           echo "$RUNNER_TEMP/circt/bin" >> "$GITHUB_PATH"
-      - name: Products match exact arithmetic
+      - name: Products and quotients match exact arithmetic
         run: |
           set -euo pipefail
           cargo test --locked --manifest-path crates/atto-hdl/Cargo.toml --test multiply -- \
             --ignored --nocapture | tee "$RUNNER_TEMP/multiply.log"
           grep -E '(^|[^_])MULTIPLY_PASS:' "$RUNNER_TEMP/multiply.log"
           grep -F 'WIDE_MULTIPLY_PASS:' "$RUNNER_TEMP/multiply.log"
+          grep -F 'DIVIDE_PASS:' "$RUNNER_TEMP/multiply.log"
   ecp5:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash

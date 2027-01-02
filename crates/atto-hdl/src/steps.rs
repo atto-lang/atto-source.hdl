@@ -171,6 +171,17 @@ fn product_cycles(bits: u32) -> u32 {
     }
 }
 
+/// The same for one division, whose quotient bits come one after another. With
+/// one cycle less, the signed ones reach only 76 to 88 MHz.
+fn division_cycles(bits: u32) -> u32 {
+    match bits {
+        64 => 66,
+        32 => 17,
+        16 => 9,
+        _ => 4,
+    }
+}
+
 /// Rough time for one operation with its wiring, in picoseconds on an ECP5. It
 /// only guides where to divide the work: it cannot change a result, and real
 /// speeds come from a timing report.
@@ -191,7 +202,8 @@ const COMMIT: u32 = 1000;
 pub(crate) fn divide(actor: &Actor, functions: &[Function], cycles: u32) -> Result<Steps, Refused> {
     let mut b = Builder::new(functions, DIGIT);
     let outputs = b.actor(actor).ok_or(Refused::TooLarge)?;
-    let needs = outputs.iter().map(|(_, id)| b.needs[*id]).max();
+    // Also of values that nothing uses, so that the rule stays simple.
+    let needs = b.needs.iter().copied().max();
     match needs {
         Some(needs) if needs > cycles => Err(Refused::Needs(needs)),
         _ => Ok(schedule(b.nodes, outputs, cycles)),
@@ -544,6 +556,7 @@ impl<'a> Builder<'a> {
                 let operands = self.either(fa, fb);
                 let (v, fault) = match op {
                     ArithOp::Mul => self.product(a, b, *ty),
+                    ArithOp::Div | ArithOp::Rem => self.division(*op, a, b, *ty),
                     ArithOp::Add | ArithOp::Sub => {
                         // One more bit holds the exact result.
                         let (bits, wide) = (ty.bits, ty.bits + 1);
@@ -688,6 +701,69 @@ impl<'a> Builder<'a> {
         (low, fault)
     }
 
+    /// A quotient or remainder, and whether the division faults.
+    ///
+    /// This is long division of the magnitudes, highest bit first: each step
+    /// subtracts the divisor if it still fits. The quotient and remainder of the
+    /// same numbers are two results of one division, which is built once.
+    fn division(&mut self, op: ArithOp, a: Id, b: Id, ty: IntTy) -> (Id, Id) {
+        let bits = ty.bits;
+        let needs = self.needs[a].max(self.needs[b]) + division_cycles(bits);
+        let zero = self.constant(0, bits);
+        let by_zero = self.push(Op::Eq(b, zero), 1);
+        let (negative_a, a) = self.magnitude(a, ty);
+        let (negative_b, b) = self.magnitude(b, ty);
+        let divisor = self.extend(b, false, bits + 1);
+        let (mut rest, mut quotient) = (zero, Vec::new());
+        for k in (0..bits).rev() {
+            let low = self.extract(a, k, 1);
+            let part = self.push(Op::Concat { high: rest, low }, bits + 1);
+            let less = self.push(Op::Sub(part, divisor), bits + 1);
+            // `rest` was below the divisor, so a difference that is not negative
+            // is below it too, and leaves the top bit zero.
+            let negative = self.extract(less, bits, 1);
+            let (part, less) = (self.extract(part, 0, bits), self.extract(less, 0, bits));
+            rest = self.mux(negative, part, less);
+            quotient.push(self.push(Op::Not(negative), 1));
+        }
+        quotient.reverse();
+        let (value, fault) = if op == ArithOp::Rem {
+            (self.negated(negative_a, rest), by_zero)
+        } else {
+            let highest = quotient[bits as usize - 1];
+            let quotient = self.join(quotient);
+            match (negative_a, negative_b) {
+                (Some(a), Some(b)) => {
+                    let negative = self.push(Op::Xor(a, b), 1);
+                    // Only the minimum divided by -1 is too large.
+                    let positive = self.push(Op::Not(negative), 1);
+                    let overflow = self.push(Op::And(highest, positive), 1);
+                    let fault = self.push(Op::Or(by_zero, overflow), 1);
+                    (self.negated(Some(negative), quotient), fault)
+                }
+                _ => (quotient, by_zero),
+            }
+        };
+        // Not the fault, which the program may also compute: `b == 0`.
+        self.needs[value] = self.needs[value].max(needs);
+        (value, fault)
+    }
+
+    /// The sign of a number of a signed type, and its distance from zero.
+    fn magnitude(&mut self, of: Id, ty: IntTy) -> (Option<Id>, Id) {
+        let negative = ty.signed.then(|| self.extract(of, ty.bits - 1, 1));
+        (negative, self.negated(negative, of))
+    }
+
+    /// Minus `of` if `negative`.
+    fn negated(&mut self, negative: Option<Id>, of: Id) -> Id {
+        let Some(negative) = negative else { return of };
+        let width = self.nodes[of].width;
+        let zero = self.constant(0, width);
+        let minus = self.push(Op::Sub(zero, of), width);
+        self.mux(negative, minus, of)
+    }
+
     /// Digit `k` of a number. In a signed one the highest digit has the sign, so
     /// every digit gets one more bit to be multiplied as a signed number.
     fn digit(&mut self, of: Id, k: u32, signed: bool) -> Id {
@@ -725,6 +801,64 @@ mod tests {
                 scope.spawn(move || every_product(digit, ty));
             }
         });
+    }
+
+    /// Every pair of 8-bit values, in one cycle and divided into steps.
+    #[test]
+    fn long_division_is_exact() {
+        std::thread::scope(|scope| {
+            for ty in [IntTy::signed(8), IntTy::unsigned(8)] {
+                for op in [ArithOp::Div, ArithOp::Rem] {
+                    for cycles in [1, 3, 9] {
+                        scope.spawn(move || every_division(op, ty, cycles));
+                    }
+                }
+            }
+        });
+    }
+
+    fn every_division(op: ArithOp, ty: IntTy, cycles: u32) {
+        let mut b = Builder::new(&[], DIGIT);
+        let inputs = ["a", "b"].map(|name| b.push(Op::Input(name.into()), 8));
+        let (value, fault) = b.division(op, inputs[0], inputs[1], ty);
+        let outputs = vec![("value".to_string(), value), ("fault".to_string(), fault)];
+        let steps = schedule(b.nodes, outputs, cycles);
+        for x in ty.min()..=ty.max() {
+            for y in ty.min()..=ty.max() {
+                let given = [("a", Value::Int(ty, x)), ("b", Value::Int(ty, y))];
+                let out = steps.run(&given, cycles, || 0xa5a5);
+                // Written out, so that it does not repeat `ArithOp::apply`.
+                let exact = match op {
+                    _ if y == 0 => None,
+                    ArithOp::Div if (x, y) == (-128, -1) => None,
+                    ArithOp::Div => {
+                        let size = x.abs() / y.abs();
+                        Some(if (x < 0) != (y < 0) { -size } else { size })
+                    }
+                    _ => {
+                        let size = x.abs() % y.abs();
+                        Some(if x < 0 { -size } else { size })
+                    }
+                };
+                let given = format!("{op:?} {x} {y} in {cycles}");
+                assert_eq!(out[1].1, u128::from(exact.is_none()), "{given}");
+                if let Some(exact) = exact {
+                    assert_eq!(out[0].1, exact as u128 & 0xff, "{given}");
+                }
+                assert_eq!(op.apply(ty, x, y), exact, "{given}");
+            }
+        }
+    }
+
+    /// The remainder of a division that is there already costs only its sign.
+    #[test]
+    fn a_quotient_and_its_remainder_share_the_division() {
+        let mut b = Builder::new(&[], DIGIT);
+        let inputs = ["a", "b"].map(|name| b.push(Op::Input(name.into()), 64));
+        b.division(ArithOp::Div, inputs[0], inputs[1], IntTy::INT);
+        let one = b.nodes.len();
+        b.division(ArithOp::Rem, inputs[0], inputs[1], IntTy::INT);
+        assert_eq!(b.nodes.len(), one + 2, "{one}");
     }
 
     fn every_product(digit: u32, ty: IntTy) {

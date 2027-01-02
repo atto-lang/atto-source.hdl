@@ -48,6 +48,15 @@ cargo run --manifest-path crates/atto-hdl/Cargo.toml -- --emit=mlir tests/fixtur
   needs an actor with `turn_cycles` (below). A function that multiplies them must
   be called by such an actor, and has no module of its own; otherwise it is the
   error `HDL_MULTIPLY_WIDTH`.
+* `Integer.div_trunc(a, b)` divides two values of the same integer type and rounds
+  toward zero. `Integer.rem(a, b)` is the remainder, with the sign of `a`, and takes
+  only `int`, as in atto-spec `decisions/2026-12-31-sized-integer-division.md`. A
+  zero divisor is a fault, and so is the smallest value of a signed type divided
+  by -1; its remainder is 0. With two constants, these are compile errors.
+  * Division always takes several clock cycles, so the rules for wide `*` apply to
+    every type. The error for a function that no actor calls is `HDL_DIVIDE_CYCLES`.
+  * `/` is rejected: on two integers it gives a `double`. `Integer.mod` is not
+    supported yet.
 * The longer spellings `int8` to `int64`, `uint8` to `uint64` and `boolean` name
   the same types.
 * Each integer type has its own range, and a result outside it is a fault.
@@ -112,7 +121,7 @@ end
   registers, so a large one is expensive.
 * `#[mailbox_capacity(2), turn_cycles(4)]` makes every turn take exactly four clock
   cycles, from 1 (the default) to 1,024, so that it can do more work at the same
-  clock speed. This is section 9 of the proposal, which is **not decided yet**.
+  clock speed. This is section 9 of the proposal, which the owner has accepted.
   * The compiler divides the work over the cycles. It may leave some unused if
     more steps would not help.
   * All effects of a turn happen at the end of its last cycle, and until then its
@@ -120,6 +129,9 @@ end
   * A turn with too few cycles for its work is the error `HDL_TURN_CYCLES`, which
     says how many it needs. A 32-bit product needs 2 and a 64-bit one 4. Products
     that use each other's results add up; others can share the same cycles.
+  * A division needs 4 cycles for 8 bits, 9 for 16, 17 for 32 and 66 for 64. This
+    also counts when nothing uses the result. `Integer.div_trunc(a, b)` and `Integer.rem(a, b)` of
+    the same values share one divider.
 * `receive` returns `void` and answers with
   `mail.respond_with(...).or_throw()`, as atto-spec
   `decisions/2026-12-31-open-surface-forms.md` (Q9) rules. The answer is one
@@ -192,11 +204,13 @@ define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());
   that covers the overflow check and the result's width, and trusts Yosys for
   the product itself.
 
-* `tests/multiply.rs` runs in the `multiply` CI job and checks the products. It
-  compiles the generated Verilog of both back ends with Verilator and compares
-  it with exact arithmetic: on every pair of 8- and 16-bit values, and on a
-  sample of about 16 million pairs for each 32- and 64-bit design, which includes
-  all pairs of values near a power of two.
+* `tests/multiply.rs` runs in the `multiply` CI job and checks products and
+  quotients. It compiles the generated Verilog of both back ends with Verilator and
+  compares it with exact arithmetic. Products are checked on every pair of 8- and
+  16-bit values, and on about 16 million pairs for each 32- and 64-bit design.
+  Quotients and remainders are checked on every pair of 8-bit values, and on fewer
+  pairs for the wider types, whose turns are long. Every sample includes all pairs
+  of values near a power of two.
 
 * `tests/clocked_actor.rs` and `tests/actor_pipeline.rs` check what one turn does
   and what is rejected. `tests/circt.rs` proves actors and two-stage pipelines on
@@ -205,8 +219,8 @@ define const level_alarm = Actor.pipe(Calibrate(), Smooth(), Threshold());
   longer random runs.
 
 * `tests/turn_cycles.rs` checks which turns of several cycles are accepted, and
-  that dividing a turn does not change its result. `src/steps.rs` checks the method
-  used for wide products on every pair of 8-bit values. `tests/circt.rs` proves
+  that dividing a turn does not change its result. `src/steps.rs` checks the methods
+  used for wide products and for division on every pair of 8-bit values. `tests/circt.rs` proves
   when a longer turn begins and ends, and that a divided turn equals an undivided
   one for all inputs.
 
@@ -258,6 +272,10 @@ These designs take several cycles for each turn:
 | One `i64` multiplication | 4 | 898 | 1134 | 16 | 99 to 106 |
 | One `i64` multiplication | 6 | 1164 | 1169 | 16 | 105 to 118 |
 | One `i64` multiplication and one addition | 6 | 975 | 1362 | 16 | 102 to 104 |
+| One `i8` division | 4 | 216 | 113 | 0 | 100 to 103 |
+| One `i16` division | 9 | 690 | 272 | 0 | 112 to 114 |
+| One `i32` division | 17 | 2390 | 793 | 0 | 94 to 96 |
+| One `i64` division | 66 | 8818 | 4686 | 0 | 110 to 117 |
 
 * Each further checked 64-bit addition in a turn adds a little over 2 ns.
 * Each addition after the first also adds a 64-bit message field here, and so
@@ -273,6 +291,12 @@ These designs take several cycles for each turn:
   share a multiplier yet.
 * More cycles stop helping once the multiplier block is the longest step. One
   product then uses 3 (32 bits) or 5 (64 bits) of its cycles.
+* A division gives one bit of the quotient after another, so its time grows with
+  the square of the width. The fewest cycles again follow from the speeds: with one
+  cycle less, `i8` reached only 76 to 83 MHz, `i16` 85 to 88, `i32` 66 to 73 and
+  `i64` 77 to 84.
+* A 64-bit division takes more than a third of this chip. Steps do not share a
+  subtractor yet.
 * CI fails if a design falls below about 80% of these speeds.
 
 ## Toward the canonical front end
